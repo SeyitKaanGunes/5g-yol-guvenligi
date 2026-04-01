@@ -1,0 +1,124 @@
+{
+  "version": "v1.2.0",
+  "tracker_backend": "bytetrack",
+  "ocr_backend": "paddleocr_onnx",
+  "behavior_backend": "tsm",
+  "pipeline": {
+    "sample_every_n_frames": 3,
+    "max_analyzed_tracks_per_frame": 3,
+    "ocr_stride": 2,
+    "low_quality": {"width": 1280, "height": 720},
+    "high_quality": {"width": 1920, "height": 1080}
+  },
+  "models": {
+    "behavior_version": "v1.2.0"
+  },
+  "vehicle_detector": {
+    "model_path": "yolov8s.pt",
+    "score_threshold": 0.28,
+    "image_size": 960,
+    "class_names": ["car", "truck", "bus", "motorcycle"]
+  },
+  "plate_detector": {
+    "model_path": "artifacts/models/plate_detector/ready/license_plate_yolov8n.pt",
+    "score_threshold": 0.22,
+    "image_size": 832
+  },
+  "driver_anchor": {
+    "model_path": "artifacts/models/driver_anchor/insightface/models/buffalo_l/det_10g.onnx",
+    "min_confidence": 0.35,
+    "image_size": 640,
+    "hold_frames": 1,
+    "min_vehicle_visible_ratio": 0.85,
+    "face_search_top_offset_ratio": 0.02,
+    "face_search_height_ratio": 0.56,
+    "face_search_side_margin_ratio": 0.04,
+    "min_face_area_ratio": 0.0012,
+    "max_face_center_y_ratio": 0.62,
+    "exit_edge_margin_ratio": 0.03,
+    "exit_previous_iou_min": 0.10,
+    "min_single_face_right_ratio": 0.46,
+    "previous_face_keep_iou_min": 0.12,
+    "max_face_jump_x_ratio": 0.18,
+    "max_face_jump_y_ratio": 0.16,
+    "selection_weights": {
+      "right_bias": 0.34,
+      "previous_iou": 0.48,
+      "face_size": 0.10,
+      "upper_position": 0.08
+    },
+    "action_zone": {
+      "width_multiplier": 2.0,
+      "height_multiplier": 2.4,
+      "vertical_shift": 0.12
+    }
+  },
+  "phone_detector": {
+    "model_path": "artifacts/models/phone_detector/ultralytics/yolo26m.pt",
+    "score_threshold": 0.40,
+    "image_size": 640,
+    "class_name": "cell phone",
+    "required_hits": 1,
+    "window_frames": 4,
+    "behavior_threshold": 0.55
+  },
+  "smoking_detector": {
+    "workspace": "cigarette-c6554",
+    "project": "cigarette-ghnlk",
+    "version": 3,
+    "confidence": 40,
+    "overlap": 30,
+    "api_url": "https://detect.roboflow.com",
+    "api_resolve": "detect.roboflow.com:443:3.169.85.85,detect.roboflow.com:443:3.169.85.22,detect.roboflow.com:443:3.169.85.89,detect.roboflow.com:443:3.169.85.3",
+    "verify_ssl": true
+  },
+  "tracker": {
+    "track_high_thresh": 0.50,
+    "track_low_thresh": 0.10,
+    "new_track_thresh": 0.60,
+    "match_thresh": 0.80,
+    "track_buffer": 30,
+    "max_candidates_per_frame": 5,
+    "min_vehicle_area_ratio": 0.004,
+    "motion_window_frames": 8,
+    "activation_displacement_px": 12,
+    "activation_velocity_px": 5,
+    "stationary_displacement_px": 4,
+    "warmup_hits": 1,
+    "lost_ttl_frames": 8,
+    "active_hold_stationary_frames": 10,
+    "weights": {"motion": 0.45, "area": 0.20, "center": 0.20, "confidence": 0.15}
+  },
+  "ocr_consensus": {
+    "det_model_path": "artifacts/models/ocr/paddle/ch_PP-OCRv5_server_det.onnx",
+    "rec_model_path": "artifacts/models/ocr/paddle/ch_PP-OCRv5_rec_server_infer.onnx",
+    "rec_char_dict_path": "artifacts/models/ocr/paddle/ppocrv5_dict.txt",
+    "allowlist": "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "min_text_length": 5,
+    "max_text_length": 9,
+    "min_confidence": 0.25,
+    "bbox_expand_ratio": 0.12,
+    "clahe_clip_limit": 2.0,
+    "bilateral_diameter": 5,
+    "upscale_factor": 2.0,
+    "window_frames": 7
+  },
+  "weaving": {
+    "window_frames": 12,
+    "direction_changes_min": 2,
+    "amplitude_ratio_min": 0.06,
+    "net_movement_ratio_min": 0.05,
+    "max_width_jitter": 0.08,
+    "lateral_approach_ratio_min": 0.15,
+    "width_growth_ratio_min": 0.30,
+    "velocity_sign_changes_min": 0
+  },
+  "debug": {
+    "enabled": true,
+    "overlay": {
+      "draw_driver_roi": true,
+      "draw_inset": true
+    }
+  },
+  "qod_config": "configs/qod.yaml"
+}

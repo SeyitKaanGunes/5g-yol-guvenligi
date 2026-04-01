@@ -1,0 +1,35 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.pyo
+*.pyd
+coverage.xml
+htmlcov/
+.env
+.env.*
+
+# Generated worktrees and local datasets
+artifacts/
+data/
+annotated/
+tmp/
+downloads/
+
+# Local media and videos
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# Local model weights and archives
+*.pt
+*.pth
+*.onnx
+*.engine
+*.bin
+*.zip
+*.rar
+
+# OS noise
+desktop.ini
