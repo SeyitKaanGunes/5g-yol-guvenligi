@@ -248,6 +248,10 @@ def _split_predictions(
 
 
 def _build_pipeline(config_path: Path) -> OfflinePipeline:
+    class _NoopCabinObjectDetector:
+        def predict_roi(self, _frame, _roi_bbox):  # noqa: ANN001
+            return []
+
     config = load_yaml(config_path)
     tracker = config["tracker"]
     pipeline_cfg = config["pipeline"]
@@ -270,6 +274,8 @@ def _build_pipeline(config_path: Path) -> OfflinePipeline:
             int(driver_anchor["image_size"]),
         ),
         phone_detector=None,
+        smoking_detector=None,
+        cabin_object_detector=_NoopCabinObjectDetector(),
         behavior_model=None,
         ocr_model=None,
         qod_scorer=None,

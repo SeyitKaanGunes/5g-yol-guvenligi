@@ -17,11 +17,14 @@ import numpy as np
 from pipeline.config import load_yaml
 from pipeline.exceptions import ModelArtifactError
 from pipeline.env import load_project_env
+from pipeline.runtime.cabin_objects import build_cabin_exclusion_regions
+from pipeline.runtime.cabin_objects import filter_cabin_object_detections
 from pipeline.runtime.components import (
     BehaviorModel,
     BehaviorResult,
     DetectorModel,
     FaceAnchorModel,
+    FaceOrientationResult,
     FaceAnchorResult,
     ObjectDetectionResult,
     PaddleOCROnnxModel,
@@ -29,7 +32,10 @@ from pipeline.runtime.components import (
     PlateDetectorModel,
     OCRResult,
     RoboflowSmokingDetectorModel,
+    SixDRepNetFaceOrientationModel,
+    YoloWorldCabinObjectModel,
 )
+from pipeline.runtime.face_orientation import classify_face_orientation, median_orientation
 from pipeline.runtime.qod import QodScorer
 from pipeline.runtime.tracker import Track, TrackManager
 from pipeline.runtime.cigarette_debug import make_mouth_roi
@@ -64,10 +70,12 @@ class OfflinePipeline:
         face_anchor_model,  # noqa: ANN001
         phone_detector,  # noqa: ANN001
         smoking_detector,  # noqa: ANN001
+        cabin_object_detector,  # noqa: ANN001
         behavior_model,  # noqa: ANN001
         ocr_model,  # noqa: ANN001
         qod_scorer: QodScorer,
         model_version: str,
+        face_orientation_model=None,  # noqa: ANN001
         sample_every_n_frames: int = 3,
         max_analyzed_tracks_per_frame: int = 3,
         ocr_stride: int = 2,
@@ -116,6 +124,16 @@ class OfflinePipeline:
         phone_window_frames: int = 3,
         phone_confidence_threshold: float = 0.35,
         phone_behavior_threshold: float = 0.55,
+        cabin_disabled_labels: set[str] | None = None,
+        cabin_exclusion_iou_threshold: float = 0.15,
+        cabin_min_stable_frames: int = 1,
+        cabin_max_box_area_ratio: float | None = None,
+        cabin_max_box_width_ratio: float | None = None,
+        cabin_max_box_height_ratio: float | None = None,
+        face_orientation_yaw_front_threshold: float = 30.0,
+        face_orientation_yaw_center_bias: float = 0.0,
+        face_orientation_yaw_right_extra_threshold: float = 0.0,
+        face_orientation_smoothing_frames: int = 2,
         weaving_window_frames: int = 12,
         weaving_direction_changes: int = 3,
         weaving_amplitude_ratio: float = 0.08,
@@ -133,6 +151,8 @@ class OfflinePipeline:
         self.face_anchor_model = face_anchor_model
         self.phone_detector = phone_detector
         self.smoking_detector = smoking_detector
+        self.cabin_object_detector = cabin_object_detector
+        self.face_orientation_model = face_orientation_model
         self.behavior_model = behavior_model
         self.ocr_model = ocr_model
         self.qod_scorer = qod_scorer
@@ -187,6 +207,16 @@ class OfflinePipeline:
         self.phone_window_frames = phone_window_frames
         self.phone_confidence_threshold = phone_confidence_threshold
         self.phone_behavior_threshold = phone_behavior_threshold
+        self.cabin_disabled_labels = cabin_disabled_labels or set()
+        self.cabin_exclusion_iou_threshold = cabin_exclusion_iou_threshold
+        self.cabin_min_stable_frames = cabin_min_stable_frames
+        self.cabin_max_box_area_ratio = cabin_max_box_area_ratio
+        self.cabin_max_box_width_ratio = cabin_max_box_width_ratio
+        self.cabin_max_box_height_ratio = cabin_max_box_height_ratio
+        self.face_orientation_yaw_front_threshold = face_orientation_yaw_front_threshold
+        self.face_orientation_yaw_center_bias = face_orientation_yaw_center_bias
+        self.face_orientation_yaw_right_extra_threshold = face_orientation_yaw_right_extra_threshold
+        self.face_orientation_smoothing_frames = max(1, int(face_orientation_smoothing_frames))
         self.weaving_window_frames = weaving_window_frames
         self.weaving_direction_changes = weaving_direction_changes
         self.weaving_amplitude_ratio = weaving_amplitude_ratio
@@ -199,6 +229,8 @@ class OfflinePipeline:
         self.behavior_clip_length = behavior_clip_length
         self.min_vehicle_visible_ratio = min_vehicle_visible_ratio
         self.phone_history: dict[str, deque[bool]] = {}
+        self.cabin_label_streaks: dict[tuple[str, str], int] = {}
+        self.face_orientation_history: dict[str, deque] = {}
         self.ocr_history: dict[str, deque[OCRResult]] = {}
         self.anchor_state: dict[str, DriverAnchorState] = {}
         self.weaving_history: dict[str, deque[tuple[float, float, float]]] = {}
@@ -460,6 +492,7 @@ class OfflinePipeline:
         phone_history = self.phone_history.get(track_id)
         if phone_history is not None:
             phone_history.clear()
+        self.face_orientation_history.pop(track_id, None)
 
     def _resolve_driver_anchor(
         self,
@@ -525,9 +558,94 @@ class OfflinePipeline:
         ]
         return strong_phone, records
 
+    def _detect_cabin_supporting_objects(
+        self,
+        *,
+        track_id: str,
+        frame: np.ndarray,
+        vehicle_bbox: BoundingBox | None,
+        face_anchor_bbox: BoundingBox | None,
+        driver_roi_bbox: BoundingBox | None,
+        phone_search_roi: BoundingBox | None,
+        mouth_roi: BoundingBox | None,
+        phone_boxes: list[ObjectDetectionResult],
+        cigarette_boxes: list[ObjectDetectionResult],
+        seen_label_keys: set[tuple[str, str]],
+    ) -> tuple[list[ObjectDetectionResult], list[SupportingObjectRecord]]:
+        if vehicle_bbox is None:
+            return [], []
+        raw_boxes = self.cabin_object_detector.predict_roi(frame, vehicle_bbox)
+        exclusion_regions = build_cabin_exclusion_regions(
+            face_anchor_bbox=face_anchor_bbox,
+            driver_roi_bbox=driver_roi_bbox,
+            phone_search_roi=phone_search_roi,
+            mouth_roi=mouth_roi,
+            phone_boxes=phone_boxes,
+            cigarette_boxes=cigarette_boxes,
+        )
+        filtered_boxes, _filter_stats = filter_cabin_object_detections(
+            raw_boxes,
+            exclusion_regions,
+            exclusion_iou_threshold=self.cabin_exclusion_iou_threshold,
+            vehicle_bbox=vehicle_bbox,
+            disabled_labels=self.cabin_disabled_labels,
+            max_box_area_ratio=self.cabin_max_box_area_ratio,
+            max_box_width_ratio=self.cabin_max_box_width_ratio,
+            max_box_height_ratio=self.cabin_max_box_height_ratio,
+        )
+        stable_boxes: list[ObjectDetectionResult] = []
+        present_labels = {box.label for box in filtered_boxes}
+        for label in present_labels:
+            streak_key = (track_id, label)
+            self.cabin_label_streaks[streak_key] = self.cabin_label_streaks.get(streak_key, 0) + 1
+            seen_label_keys.add(streak_key)
+        for box in filtered_boxes:
+            if self.cabin_label_streaks.get((track_id, box.label), 0) >= self.cabin_min_stable_frames:
+                stable_boxes.append(box)
+        records = [
+            SupportingObjectRecord(label=box.label, confidence=box.confidence, bbox=box.bbox)
+            for box in stable_boxes
+        ]
+        return stable_boxes, records
+
     def _phone_evidence_recent(self, track_id: str) -> bool:
         history = self.phone_history.get(track_id)
         return bool(history) and any(history)
+
+    def _predict_face_orientation(
+        self,
+        *,
+        track_id: str,
+        frame: np.ndarray,
+        face_anchor_bbox: BoundingBox | None,
+        vehicle_bbox: BoundingBox | None,
+    ) -> tuple[str | None, FaceOrientationResult | None]:
+        if self.face_orientation_model is None or face_anchor_bbox is None or vehicle_bbox is None:
+            self.face_orientation_history.pop(track_id, None)
+            return None, None
+        orientation = self.face_orientation_model.predict_face(
+            frame,
+            face_anchor_bbox,
+            region_bbox=vehicle_bbox,
+        )
+        if orientation is None:
+            self.face_orientation_history.pop(track_id, None)
+            return None, None
+        history = self.face_orientation_history.setdefault(
+            track_id,
+            deque(maxlen=self.face_orientation_smoothing_frames),
+        )
+        history.append(orientation)
+        smoothed_orientation = median_orientation(list(history))
+        if smoothed_orientation is None:
+            return None, None
+        label = classify_face_orientation(
+            smoothed_orientation,
+            yaw_front_threshold_deg=self.face_orientation_yaw_front_threshold,
+            yaw_center_bias_deg=self.face_orientation_yaw_center_bias,
+            yaw_right_extra_threshold_deg=self.face_orientation_yaw_right_extra_threshold,
+        )
+        return label, smoothed_orientation
 
     def _phone_search_roi(
         self,
@@ -709,12 +827,17 @@ class OfflinePipeline:
         weaving_triggered: bool,
         qod_reason: str,
         driver_anchor_tags: list[str],
+        face_orientation_label: str | None,
         direct_phone: bool,
         direct_cigarette: bool,
         inactive_present: bool,
     ) -> list[str]:
         tags = [f"behavior:{behavior_label}"]
         tags.extend(driver_anchor_tags)
+        if face_orientation_label is not None:
+            tags.append(f"face_dir:{face_orientation_label}")
+            if face_orientation_label in {"sol", "sag"}:
+                tags.append("driver_attention_off_center")
         if direct_phone:
             tags.append("direct_cell_phone")
         if direct_cigarette:
@@ -743,16 +866,22 @@ class OfflinePipeline:
         plate_conf_by_track: dict[str, float],
         supporting_objects_by_track: dict[str, list[ObjectDetectionResult]],
         explanation_tags_by_track: dict[str, list[str]],
+        face_orientation_by_track: dict[str, tuple[str, FaceOrientationResult]] | None = None,
     ) -> np.ndarray:
         annotated = frame.copy()
+        face_orientation_by_track = face_orientation_by_track or {}
         plate_color = (0, 165, 255)
         driver_roi_color = (255, 255, 0)
         face_color = (255, 0, 0)
+        face_orientation_color = (0, 215, 255)
         support_colors = {
             "cell phone": (255, 0, 255),
             "cigarette": (0, 0, 255),
         }
         text_color = (255, 255, 255)
+        label_font_scale = 0.72
+        label_thickness = 2
+        small_label_scale = 0.66
         state_colors = {
             "active_moving": (0, 255, 0),
             "inactive_stationary": (128, 128, 128),
@@ -776,9 +905,9 @@ class OfflinePipeline:
                 vehicle_text,
                 (track.bbox.x_min, max(20, track.bbox.y_min - 10)),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
+                label_font_scale,
                 color,
-                2,
+                label_thickness,
                 cv2.LINE_AA,
             )
             if event is not None and event.plate_bbox is not None:
@@ -795,9 +924,9 @@ class OfflinePipeline:
                         f"plate:{event.plate_text} p:{plate_conf_by_track.get(track.track_id, 0.0):.2f}",
                         (event.plate_bbox.x_min, max(20, event.plate_bbox.y_min - 10)),
                         cv2.FONT_HERSHEY_SIMPLEX,
-                        0.5,
+                        label_font_scale,
                         plate_color,
-                        2,
+                        label_thickness,
                         cv2.LINE_AA,
                     )
                 elif track.track_id in plate_conf_by_track:
@@ -806,9 +935,9 @@ class OfflinePipeline:
                         f"plate_conf:{plate_conf_by_track[track.track_id]:.2f}",
                         (event.plate_bbox.x_min, max(20, event.plate_bbox.y_min - 10)),
                         cv2.FONT_HERSHEY_SIMPLEX,
-                        0.5,
+                        label_font_scale,
                         plate_color,
-                        2,
+                        label_thickness,
                         cv2.LINE_AA,
                     )
         for track_id, driver_roi_bbox in driver_roi_by_track.items():
@@ -826,9 +955,9 @@ class OfflinePipeline:
                 f"driver_roi:{track_id}",
                 (driver_roi_bbox.x_min, min(frame.shape[0] - 10, driver_roi_bbox.y_max + 20)),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
+                label_font_scale,
                 driver_roi_color,
-                2,
+                label_thickness,
                 cv2.LINE_AA,
             )
         for track_id, face_anchor_bbox in face_anchor_by_track.items():
@@ -844,14 +973,26 @@ class OfflinePipeline:
                 f"driver_face:{track_id}:{face_anchor_conf_by_track.get(track_id, 0.0):.2f}",
                 (face_anchor_bbox.x_min, max(20, face_anchor_bbox.y_min - 10)),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
+                small_label_scale,
                 face_color,
-                2,
+                label_thickness,
                 cv2.LINE_AA,
             )
+            if track_id in face_orientation_by_track:
+                face_dir, orientation = face_orientation_by_track[track_id]
+                cv2.putText(
+                    annotated,
+                    f"face_dir:{face_dir} yaw:{orientation.yaw:.1f}",
+                    (face_anchor_bbox.x_min, max(42, face_anchor_bbox.y_min - 32)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    small_label_scale,
+                    face_orientation_color,
+                    label_thickness,
+                    cv2.LINE_AA,
+                )
         for track_id, objects in supporting_objects_by_track.items():
             for obj in objects:
-                object_color = support_colors.get(obj.label, (255, 0, 255))
+                object_color = (0, 200, 255) if obj.label.startswith("cabin:") else support_colors.get(obj.label, (255, 0, 255))
                 cv2.rectangle(
                     annotated,
                     (obj.bbox.x_min, obj.bbox.y_min),
@@ -864,9 +1005,9 @@ class OfflinePipeline:
                     f"{track_id}:{obj.label}:{obj.confidence:.2f}",
                     (obj.bbox.x_min, max(20, obj.bbox.y_min - 10)),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.45,
+                    small_label_scale,
                     object_color,
-                    2,
+                    label_thickness,
                     cv2.LINE_AA,
                 )
         if explanation_tags_by_track:
@@ -878,9 +1019,9 @@ class OfflinePipeline:
                 "xai:" + " | ".join(summary_tags[:3]),
                 (20, annotated.shape[0] - 20),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
+                label_font_scale,
                 text_color,
-                2,
+                label_thickness,
                 cv2.LINE_AA,
             )
         if self.draw_debug_inset and driver_roi_by_track:
@@ -938,7 +1079,10 @@ class OfflinePipeline:
             detections = self.vehicle_detector.predict(low_frame)
             selection = self.tracker.update(detections, low_frame.shape)
             analyses: list[dict[str, object]] = []
+            analyzed_track_ids: set[str] = set()
+            seen_cabin_label_keys: set[tuple[str, str]] = set()
             for track in self._rank_active_tracks(selection.active_tracks):
+                analyzed_track_ids.add(track.track_id)
                 track_id = track.track_id
                 self.track_sample_counts[track_id] = self.track_sample_counts.get(track_id, 0) + 1
                 driver_roi_bbox, face_anchor_bbox, face_anchor_conf, driver_anchor_tags, visible_ratio = self._resolve_driver_anchor(
@@ -950,6 +1094,12 @@ class OfflinePipeline:
                 source_driver_roi_bbox = self._scale_bbox(driver_roi_bbox, low_frame, source_frame)
                 source_face_anchor_bbox = self._scale_bbox(face_anchor_bbox, low_frame, source_frame)
                 anchor_valid = driver_roi_bbox is not None and visible_ratio >= self.min_vehicle_visible_ratio
+                face_orientation_label, face_orientation_result = self._predict_face_orientation(
+                    track_id=track_id,
+                    frame=source_frame,
+                    face_anchor_bbox=source_face_anchor_bbox if anchor_valid else None,
+                    vehicle_bbox=source_vehicle_bbox if anchor_valid else None,
+                )
                 behavior_buffer = self.behavior_frame_history.setdefault(track_id, deque(maxlen=self.behavior_clip_length))
                 if anchor_valid:
                     roi_crop = self._crop_with_bbox(source_frame, source_driver_roi_bbox, fallback_to_full_frame=False)
@@ -978,6 +1128,18 @@ class OfflinePipeline:
                     SupportingObjectRecord(label=box.label, confidence=box.confidence, bbox=box.bbox)
                     for box in smoking_boxes_pre
                 ]
+                cabin_boxes_pre, cabin_supporting_pre = self._detect_cabin_supporting_objects(
+                    track_id=track_id,
+                    frame=source_frame,
+                    vehicle_bbox=source_vehicle_bbox,
+                    face_anchor_bbox=source_face_anchor_bbox,
+                    driver_roi_bbox=source_driver_roi_bbox,
+                    phone_search_roi=phone_search_roi,
+                    mouth_roi=smoking_search_roi,
+                    phone_boxes=phone_boxes_pre,
+                    cigarette_boxes=smoking_boxes_pre,
+                    seen_label_keys=seen_cabin_label_keys,
+                )
                 smoking_detected_pre = bool(smoking_boxes_pre)
                 smoking_conf_pre = max((box.confidence for box in smoking_boxes_pre), default=0.0)
                 if anchor_valid:
@@ -1031,6 +1193,8 @@ class OfflinePipeline:
                         "driver_roi_bbox": source_driver_roi_bbox,
                         "face_anchor_bbox": source_face_anchor_bbox,
                         "face_anchor_conf": face_anchor_conf,
+                        "face_orientation_label": face_orientation_label,
+                        "face_orientation_result": face_orientation_result,
                         "driver_anchor_tags": driver_anchor_tags,
                         "behavior_buffer": list(behavior_buffer),
                         "behavior_result_pre": behavior_result_pre,
@@ -1038,6 +1202,8 @@ class OfflinePipeline:
                         "phone_supporting_pre": phone_supporting_pre,
                         "smoking_boxes_pre": smoking_boxes_pre,
                         "smoking_supporting_pre": smoking_supporting_pre,
+                        "cabin_boxes_pre": cabin_boxes_pre,
+                        "cabin_supporting_pre": cabin_supporting_pre,
                         "smoking_search_roi": smoking_search_roi,
                         "source_vehicle_bbox": source_vehicle_bbox,
                         "plate_bbox_pre": plate_bbox_pre,
@@ -1048,6 +1214,13 @@ class OfflinePipeline:
                         "decision": decision,
                     }
                 )
+
+            stale_cabin_keys = [
+                key for key in self.cabin_label_streaks
+                if key[0] not in analyzed_track_ids or key not in seen_cabin_label_keys
+            ]
+            for stale_key in stale_cabin_keys:
+                self.cabin_label_streaks.pop(stale_key, None)
 
             qod_target = None
             triggered_analyses = [analysis for analysis in analyses if analysis["decision"].triggered]
@@ -1065,6 +1238,7 @@ class OfflinePipeline:
             driver_roi_by_track: dict[str, BoundingBox] = {}
             face_anchor_by_track: dict[str, BoundingBox] = {}
             face_anchor_conf_by_track: dict[str, float] = {}
+            face_orientation_by_track: dict[str, tuple[str, FaceOrientationResult]] = {}
             plate_conf_by_track: dict[str, float] = {}
             supporting_objects_by_track: dict[str, list[ObjectDetectionResult]] = {}
             explanation_tags_by_track: dict[str, list[str]] = {}
@@ -1074,11 +1248,15 @@ class OfflinePipeline:
                 driver_roi_bbox = analysis["driver_roi_bbox"]
                 face_anchor_bbox = analysis["face_anchor_bbox"]
                 face_anchor_conf = analysis["face_anchor_conf"]
+                face_orientation_label = analysis["face_orientation_label"]
+                face_orientation_result = analysis["face_orientation_result"]
                 behavior_post = analysis["behavior_result_pre"]
                 phone_boxes_post = analysis["phone_boxes_pre"]
                 phone_supporting_post = analysis["phone_supporting_pre"]
                 smoking_boxes_post = analysis["smoking_boxes_pre"]
                 smoking_supporting_post = analysis["smoking_supporting_pre"]
+                cabin_boxes_post = analysis["cabin_boxes_pre"]
+                cabin_supporting_post = analysis["cabin_supporting_pre"]
                 ocr_post = analysis["ocr_pre"]
                 final_plate_bbox = analysis["plate_bbox_pre"]
                 final_plate_conf = analysis["plate_conf_pre"]
@@ -1148,6 +1326,7 @@ class OfflinePipeline:
                     bool(analysis["weaving_triggered"]),
                     decision.reason if decision.triggered else "none",
                     list(analysis["driver_anchor_tags"]),
+                    face_orientation_label,
                     any(box.confidence >= self.phone_confidence_threshold for box in phone_boxes_post),
                     any(box.label == "cigarette" for box in smoking_boxes_post),
                     bool(selection.inactive_tracks),
@@ -1182,14 +1361,14 @@ class OfflinePipeline:
                         ocr_conf_pre_qod=analysis["ocr_pre"].confidence,
                         behavior_label_pre_qod=analysis["behavior_result_pre"].label,
                         behavior_conf_pre_qod=analysis["behavior_result_pre"].confidence,
-                        supporting_objects_pre_qod=list(analysis["phone_supporting_pre"]) + list(analysis["smoking_supporting_pre"]),
+                        supporting_objects_pre_qod=list(analysis["phone_supporting_pre"]) + list(analysis["smoking_supporting_pre"]) + list(analysis["cabin_supporting_pre"]),
                         qod_trigger_reason=decision.reason,
                         qod_requested_at_ms=qod_requested_at_ms,
                         ocr_text_post_qod=ocr_post.text,
                         ocr_conf_post_qod=ocr_post.confidence,
                         behavior_label_post_qod=behavior_post.label,
                         behavior_conf_post_qod=behavior_post.confidence,
-                        supporting_objects_post_qod=phone_supporting_post + smoking_supporting_post,
+                        supporting_objects_post_qod=phone_supporting_post + smoking_supporting_post + cabin_supporting_post,
                         explanation_tags=explanation_tags,
                     )
                 )
@@ -1200,9 +1379,11 @@ class OfflinePipeline:
                     face_anchor_by_track[track.track_id] = face_anchor_bbox
                 if face_anchor_conf is not None:
                     face_anchor_conf_by_track[track.track_id] = float(face_anchor_conf)
+                if face_orientation_label is not None and face_orientation_result is not None:
+                    face_orientation_by_track[track.track_id] = (face_orientation_label, face_orientation_result)
                 if final_plate_conf is not None:
                     plate_conf_by_track[track.track_id] = float(final_plate_conf)
-                combined_supporting = list(phone_boxes_post) + list(smoking_boxes_post)
+                combined_supporting = list(phone_boxes_post) + list(smoking_boxes_post) + list(cabin_boxes_post)
                 if combined_supporting:
                     supporting_objects_by_track[track.track_id] = combined_supporting
                 explanation_tags_by_track[track.track_id] = explanation_tags
@@ -1215,6 +1396,7 @@ class OfflinePipeline:
                     driver_roi_by_track=driver_roi_by_track,
                     face_anchor_by_track=face_anchor_by_track,
                     face_anchor_conf_by_track=face_anchor_conf_by_track,
+                    face_orientation_by_track=face_orientation_by_track,
                     plate_conf_by_track=plate_conf_by_track,
                     supporting_objects_by_track=supporting_objects_by_track,
                     explanation_tags_by_track=explanation_tags_by_track,
@@ -1256,8 +1438,10 @@ def run_offline_pipeline(input_path: Path, config_path: Path, models_dir: Path, 
     vehicle_config = config["vehicle_detector"]
     plate_config = config["plate_detector"]
     driver_anchor_config = config["driver_anchor"]
+    face_orientation_config = config["face_orientation"]
     phone_config = config["phone_detector"]
     smoking_config = config["smoking_detector"]
+    cabin_object_config = config["cabin_object_detector"]
     ocr_config = config["ocr_consensus"]
     tracker_config = config["tracker"]
     weaving_config = config["weaving"]
@@ -1283,6 +1467,9 @@ def run_offline_pipeline(input_path: Path, config_path: Path, models_dir: Path, 
         msg = "Smoking detector icin ROBOFLOW_API_KEY gerekli."
         raise ModelArtifactError(msg)
     behavior_model = BehaviorModel(behavior_path)
+    cabin_model_path = Path(str(cabin_object_config["model_path"]))
+    if not cabin_model_path.is_absolute():
+        cabin_model_path = Path.cwd() / cabin_model_path
     pipeline = OfflinePipeline(
         vehicle_detector=DetectorModel(
             model_path=str(vehicle_config["model_path"]),
@@ -1316,6 +1503,15 @@ def run_offline_pipeline(input_path: Path, config_path: Path, models_dir: Path, 
             api_url=str(smoking_config["api_url"]),
             api_resolve=str(smoking_config.get("api_resolve", "")),
             verify_ssl=bool(smoking_config.get("verify_ssl", True)),
+        ),
+        cabin_object_detector=YoloWorldCabinObjectModel(
+            model_path=cabin_model_path,
+            prompts=[str(item) for item in cabin_object_config["prompts"]],
+            score_threshold=float(cabin_object_config["score_threshold"]),
+            image_size=int(cabin_object_config["image_size"]),
+        ),
+        face_orientation_model=SixDRepNetFaceOrientationModel(
+            face_expand_ratio=float(face_orientation_config["face_expand_ratio"]),
         ),
         behavior_model=behavior_model,
         ocr_model=PaddleOCROnnxModel(
@@ -1382,6 +1578,28 @@ def run_offline_pipeline(input_path: Path, config_path: Path, models_dir: Path, 
         phone_window_frames=int(phone_config["window_frames"]),
         phone_confidence_threshold=float(phone_config["score_threshold"]),
         phone_behavior_threshold=float(phone_config["behavior_threshold"]),
+        cabin_disabled_labels={str(label) for label in cabin_object_config.get("disabled_labels", [])},
+        cabin_exclusion_iou_threshold=float(cabin_object_config["exclusion_iou_threshold"]),
+        cabin_min_stable_frames=int(cabin_object_config.get("min_stable_frames", 1)),
+        cabin_max_box_area_ratio=(
+            float(cabin_object_config["max_box_area_ratio"])
+            if cabin_object_config.get("max_box_area_ratio") is not None
+            else None
+        ),
+        cabin_max_box_width_ratio=(
+            float(cabin_object_config["max_box_width_ratio"])
+            if cabin_object_config.get("max_box_width_ratio") is not None
+            else None
+        ),
+        cabin_max_box_height_ratio=(
+            float(cabin_object_config["max_box_height_ratio"])
+            if cabin_object_config.get("max_box_height_ratio") is not None
+            else None
+        ),
+        face_orientation_yaw_front_threshold=float(face_orientation_config["yaw_front_threshold_deg"]),
+        face_orientation_yaw_center_bias=float(face_orientation_config.get("yaw_center_bias_deg", 0.0)),
+        face_orientation_yaw_right_extra_threshold=float(face_orientation_config.get("yaw_right_extra_threshold_deg", 0.0)),
+        face_orientation_smoothing_frames=int(face_orientation_config.get("smoothing_frames", 1)),
         weaving_window_frames=int(weaving_config["window_frames"]),
         weaving_direction_changes=int(weaving_config["direction_changes_min"]),
         weaving_amplitude_ratio=float(weaving_config["amplitude_ratio_min"]),

@@ -32,6 +32,11 @@ class _StubSmokingDetector:
         return []
 
 
+class _StubCabinObjectDetector:
+    def predict_roi(self, _frame, _roi_bbox):  # noqa: ANN001
+        return []
+
+
 class _StubBehavior:
     def predict(self, _frames):  # noqa: ANN001
         return BehaviorResult(label="normal", confidence=0.0)
@@ -49,6 +54,7 @@ def _build_pipeline() -> OfflinePipeline:
         face_anchor_model=_StubFaceAnchor(),
         phone_detector=_StubPhoneDetector(),
         smoking_detector=_StubSmokingDetector(),
+        cabin_object_detector=_StubCabinObjectDetector(),
         behavior_model=_StubBehavior(),
         ocr_model=_StubOCR(),
         qod_scorer=QodScorer("configs/qod.yaml"),

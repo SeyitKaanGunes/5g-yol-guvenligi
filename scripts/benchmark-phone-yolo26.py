@@ -33,6 +33,11 @@ class NoopSmokingDetector:
         return []
 
 
+class NoopCabinObjectDetector:
+    def predict_roi(self, frame, roi_bbox: BoundingBox | None) -> list[ObjectDetectionResult]:  # noqa: ANN001
+        return []
+
+
 class NoopBehaviorModel:
     clip_length = 8
 
@@ -89,6 +94,7 @@ def build_pipeline(config_path: Path, model_path: Path, score_threshold: float |
             class_name=str(phone_config["class_name"]),
         ),
         smoking_detector=NoopSmokingDetector(),
+        cabin_object_detector=NoopCabinObjectDetector(),
         behavior_model=NoopBehaviorModel(),
         ocr_model=NoopOCRModel(),
         qod_scorer=NoopQodScorer(),
@@ -259,7 +265,7 @@ def benchmark_video(pipeline: OfflinePipeline, input_path: Path, output_dir: Pat
                 f"phone_roi:{track_id}",
                 (roi_bbox.x_min, min(annotated.shape[0] - 10, roi_bbox.y_max + 20)),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
+                0.72,
                 roi_color,
                 2,
                 cv2.LINE_AA,

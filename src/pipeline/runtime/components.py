@@ -58,6 +58,13 @@ class FaceAnchorResult:
     confidence: float
 
 
+@dataclass(slots=True)
+class FaceOrientationResult:
+    pitch: float
+    yaw: float
+    roll: float
+
+
 def _resolve_torch_device():
     try:
         import torch
@@ -250,6 +257,129 @@ class PhoneDetectorModel:
                 )
             )
         return results
+
+
+class YoloWorldCabinObjectModel:
+    def __init__(
+        self,
+        model_path: str | Path,
+        prompts: list[str],
+        score_threshold: float,
+        *,
+        image_size: int = 960,
+    ) -> None:
+        try:
+            from ultralytics import YOLOWorld
+        except ModuleNotFoundError as exc:
+            msg = "ultralytics bagimliligi eksik."
+            raise DependencyMissingError(msg) from exc
+        _device, device_name = _resolve_torch_device()
+        self.device_name = device_name
+        self.score_threshold = score_threshold
+        self.image_size = image_size
+        self.prompts = list(prompts)
+        self.model = YOLOWorld(str(model_path))
+        self.model.set_classes(self.prompts)
+
+    def predict_roi(self, frame, roi_bbox: BoundingBox | None) -> list[ObjectDetectionResult]:  # noqa: ANN001
+        if roi_bbox is None:
+            return []
+        crop = frame[roi_bbox.y_min:roi_bbox.y_max, roi_bbox.x_min:roi_bbox.x_max]
+        if crop.size == 0:
+            return []
+        prediction = self.model.predict(
+            source=crop,
+            conf=self.score_threshold,
+            imgsz=self.image_size,
+            device=self.device_name,
+            verbose=False,
+        )[0]
+        detections: list[ObjectDetectionResult] = []
+        if prediction.boxes is None:
+            return detections
+        names = prediction.names
+        for box in prediction.boxes:
+            confidence = float(box.conf.item())
+            if confidence < self.score_threshold:
+                continue
+            cls_index = int(box.cls.item())
+            label = str(names.get(cls_index, cls_index)).lower()
+            x_min, y_min, x_max, y_max = map(int, box.xyxy[0].tolist())
+            if x_max <= x_min or y_max <= y_min:
+                continue
+            detections.append(
+                ObjectDetectionResult(
+                    label=label,
+                    confidence=confidence,
+                    bbox=BoundingBox(
+                        x_min=roi_bbox.x_min + x_min,
+                        y_min=roi_bbox.y_min + y_min,
+                        x_max=roi_bbox.x_min + x_max,
+                        y_max=roi_bbox.y_min + y_max,
+                    ),
+                )
+            )
+        return detections
+
+
+class SixDRepNetFaceOrientationModel:
+    def __init__(self, *, face_expand_ratio: float = 0.35) -> None:
+        try:
+            import importlib.util
+            import sys
+
+            package_spec = importlib.util.find_spec("sixdrepnet")
+            if package_spec is None or package_spec.origin is None:
+                raise ModuleNotFoundError("sixdrepnet")
+            package_dir = str(Path(package_spec.origin).resolve().parent)
+            if package_dir not in sys.path:
+                sys.path.insert(0, package_dir)
+            from sixdrepnet import SixDRepNet
+        except ModuleNotFoundError as exc:
+            msg = "sixdrepnet bagimliligi eksik."
+            raise DependencyMissingError(msg) from exc
+        _device, device_name = _resolve_torch_device()
+        self.device_name = device_name
+        self.face_expand_ratio = face_expand_ratio
+        gpu_id = 0 if device_name.startswith("cuda") else -1
+        self.model = SixDRepNet(gpu_id=gpu_id)
+
+    def _expanded_face_bbox(
+        self,
+        face_bbox: BoundingBox,
+        frame_shape: tuple[int, int, int] | tuple[int, int],
+        *,
+        region_bbox: BoundingBox | None = None,
+    ) -> BoundingBox:
+        expanded = _expand_bbox(face_bbox, frame_shape, self.face_expand_ratio)
+        if region_bbox is None:
+            return expanded
+        return BoundingBox(
+            x_min=max(region_bbox.x_min, expanded.x_min),
+            y_min=max(region_bbox.y_min, expanded.y_min),
+            x_max=min(region_bbox.x_max, expanded.x_max),
+            y_max=min(region_bbox.y_max, expanded.y_max),
+        )
+
+    def predict_face(
+        self,
+        frame,
+        face_bbox: BoundingBox | None,
+        *,
+        region_bbox: BoundingBox | None = None,
+    ) -> FaceOrientationResult | None:  # noqa: ANN001
+        if face_bbox is None:
+            return None
+        crop_bbox = self._expanded_face_bbox(face_bbox, frame.shape, region_bbox=region_bbox)
+        crop = frame[crop_bbox.y_min:crop_bbox.y_max, crop_bbox.x_min:crop_bbox.x_max]
+        if crop.size == 0:
+            return None
+        pitch, yaw, roll = self.model.predict(crop)
+        return FaceOrientationResult(
+            pitch=float(pitch[0]),
+            yaw=float(yaw[0]),
+            roll=float(roll[0]),
+        )
 
 
 class FaceAnchorModel:

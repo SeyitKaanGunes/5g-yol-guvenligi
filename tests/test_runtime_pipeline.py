@@ -289,6 +289,27 @@ class FakeSmokingDetector:
         ]
 
 
+class FakeCabinObjectDetector:
+    def __init__(self, mode: str = "none") -> None:
+        self.mode = mode
+
+    def predict_roi(self, _frame, roi_bbox):  # noqa: ANN001
+        if roi_bbox is None or self.mode == "none":
+            return []
+        return [
+            ObjectDetectionResult(
+                label="cabin:toy",
+                confidence=0.42,
+                bbox=BoundingBox(
+                    x_min=roi_bbox.x_min + 20,
+                    y_min=roi_bbox.y_max - 70,
+                    x_max=min(roi_bbox.x_max, roi_bbox.x_min + 95),
+                    y_max=min(roi_bbox.y_max, roi_bbox.y_max - 20),
+                ),
+            )
+        ]
+
+
 class FakeBehaviorModel:
     def __init__(self, label: str, confidence: float) -> None:
         self.label = label
@@ -347,6 +368,7 @@ def _build_pipeline(**overrides) -> OfflinePipeline:
         "face_anchor_model": FakeFaceAnchorModel(),
         "phone_detector": FakePhoneDetector("none"),
         "smoking_detector": FakeSmokingDetector("always"),
+        "cabin_object_detector": FakeCabinObjectDetector("none"),
         "behavior_model": FakeBehaviorModel("smoking", 0.95),
         "ocr_model": FakeOCRModel(),
         "qod_scorer": QodScorer("configs/qod.yaml"),
@@ -436,6 +458,26 @@ def test_offline_pipeline_uses_roboflow_cigarette_for_smoking(tmp_path: Path) ->
     assert any("direct_cigarette" in record.explanation_tags for record in evidence)
     assert any(
         any(obj.label == "cigarette" for obj in record.supporting_objects_pre_qod)
+        for record in evidence
+    )
+
+
+def test_offline_pipeline_adds_cabin_supporting_objects_without_changing_behavior(tmp_path: Path) -> None:
+    video_path = tmp_path / "video_cabin.mp4"
+    _write_video(video_path)
+    pipeline = _build_pipeline(
+        behavior_model=FakeBehaviorModel("normal", 0.6),
+        smoking_detector=FakeSmokingDetector("none"),
+        phone_detector=FakePhoneDetector("none"),
+        cabin_object_detector=FakeCabinObjectDetector("always"),
+        face_anchor_model=FakeFaceAnchorModel([False]),
+        sample_every_n_frames=1,
+    )
+    events, evidence = pipeline.process_video(video_path)
+    assert events
+    assert all(event.behavior_label == "normal" for event in events)
+    assert any(
+        any(obj.label == "cabin:toy" for obj in record.supporting_objects_pre_qod)
         for record in evidence
     )
 

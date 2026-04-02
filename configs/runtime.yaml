@@ -53,6 +53,15 @@
       "vertical_shift": 0.12
     }
   },
+  "face_orientation": {
+    "model_family": "sixdrepnet",
+    "interval_seconds": 0.5,
+    "yaw_front_threshold_deg": 30.0,
+    "yaw_center_bias_deg": 0.0,
+    "yaw_right_extra_threshold_deg": 12.0,
+    "face_expand_ratio": 0.50,
+    "smoothing_frames": 2
+  },
   "phone_detector": {
     "model_path": "artifacts/models/phone_detector/ultralytics/yolo26m.pt",
     "score_threshold": 0.40,
@@ -71,6 +80,48 @@
     "api_url": "https://detect.roboflow.com",
     "api_resolve": "detect.roboflow.com:443:3.169.85.85,detect.roboflow.com:443:3.169.85.22,detect.roboflow.com:443:3.169.85.89,detect.roboflow.com:443:3.169.85.3",
     "verify_ssl": true
+  },
+  "cabin_object_detector": {
+    "model_path": "yolov8s-world.pt",
+    "score_threshold": 0.18,
+    "image_size": 960,
+    "prompts": [
+      "bottle",
+      "cup",
+      "can",
+      "bag",
+      "backpack",
+      "handbag",
+      "box",
+      "book",
+      "paper",
+      "tissue box",
+      "tablet",
+      "laptop",
+      "toy",
+      "child seat",
+      "jacket",
+      "umbrella"
+    ],
+    "blacklist": [
+      "cell phone",
+      "phone",
+      "smartphone",
+      "cigarette",
+      "person",
+      "face",
+      "hand"
+    ],
+    "disabled_labels": [
+      "cabin:laptop",
+      "cabin:child_seat",
+      "cabin:helmet"
+    ],
+    "min_stable_frames": 1,
+    "exclusion_iou_threshold": 0.15,
+    "max_box_area_ratio": 0.20,
+    "max_box_width_ratio": 0.55,
+    "max_box_height_ratio": 0.55
   },
   "tracker": {
     "track_high_thresh": 0.50,
