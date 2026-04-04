@@ -39,6 +39,7 @@ def expand_bbox_within_region(
 def make_mouth_roi(
     face_bbox: BoundingBox,
     *,
+    face_direction: str | None = None,
     region_bbox: BoundingBox,
     frame_shape: tuple[int, int, int] | tuple[int, int],
 ) -> BoundingBox:
@@ -48,11 +49,18 @@ def make_mouth_roi(
     mouth_center_y = face_bbox.y_min + (0.72 * face_height)
     top_extent = 0.6 * face_height
     bottom_extent = 1.4 * face_height
-    roi_half_width = (2.2 * face_width) / 2.0
+    left_extent = 1.1 * face_width
+    right_extent = 1.1 * face_width
+    if face_direction == "sag":
+        left_extent = 0.9 * face_width
+        right_extent = 1.5 * face_width
+    elif face_direction == "sol":
+        left_extent = 1.5 * face_width
+        right_extent = 0.9 * face_width
     mouth_bbox = BoundingBox(
-        x_min=max(0, int(round(face_center_x - roi_half_width))),
+        x_min=max(0, int(round(face_center_x - left_extent))),
         y_min=max(0, int(round(mouth_center_y - top_extent))),
-        x_max=max(1, int(round(face_center_x + roi_half_width))),
+        x_max=max(1, int(round(face_center_x + right_extent))),
         y_max=max(1, int(round(mouth_center_y + bottom_extent))),
     )
     return clip_bbox_to_region(mouth_bbox, region_bbox, frame_shape)

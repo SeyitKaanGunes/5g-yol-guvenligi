@@ -101,7 +101,6 @@ def build_context_pipeline(config_path: Path) -> OfflinePipeline:
         ),
         smoking_detector=NoopSmokingDetector(),
         cabin_object_detector=NoopCabinObjectDetector(),
-        behavior_model=NoopBehaviorModel(),
         ocr_model=NoopOCRModel(),
         qod_scorer=NoopQodScorer(),
         model_version="cabin-object-benchmark",
@@ -153,8 +152,6 @@ def build_context_pipeline(config_path: Path) -> OfflinePipeline:
         phone_required_hits=int(phone_config["required_hits"]),
         phone_window_frames=int(phone_config["window_frames"]),
         phone_confidence_threshold=float(phone_config["score_threshold"]),
-        phone_behavior_threshold=float(phone_config["behavior_threshold"]),
-        behavior_clip_length=8,
     )
 
 
@@ -293,10 +290,12 @@ def benchmark_video(
                 if anchor_valid and source_driver_roi_bbox is not None and source_vehicle_bbox is not None
                 else None
             )
-            mouth_roi = (
-                pipeline._smoking_search_roi(source_face_anchor_bbox, source_vehicle_bbox, source_frame.shape)
-                if anchor_valid and source_face_anchor_bbox is not None and source_vehicle_bbox is not None
-                else None
+            mouth_roi, _smoking_roi_tags = pipeline._smoking_search_roi(
+                track_id=track.track_id,
+                face_bbox=source_face_anchor_bbox if anchor_valid else None,
+                face_direction=None,
+                vehicle_bbox=source_vehicle_bbox,
+                frame_shape=source_frame.shape,
             )
             phone_boxes = pipeline.phone_detector.predict_roi(source_frame, phone_search_roi) if phone_search_roi is not None else []
             exclusion_regions = build_cabin_exclusion_regions(

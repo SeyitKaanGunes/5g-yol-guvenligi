@@ -2,7 +2,6 @@
   "version": "v1.2.0",
   "tracker_backend": "bytetrack",
   "ocr_backend": "paddleocr_onnx",
-  "behavior_backend": "tsm",
   "pipeline": {
     "sample_every_n_frames": 3,
     "max_analyzed_tracks_per_frame": 3,
@@ -10,8 +9,25 @@
     "low_quality": {"width": 1280, "height": 720},
     "high_quality": {"width": 1920, "height": 1080}
   },
-  "models": {
-    "behavior_version": "v1.2.0"
+  "supporting_schedule": {
+    "face_orientation_interval_frames": 6,
+    "face_orientation_promotion_interval_frames": 3,
+    "fatigue_interval_frames": 3,
+    "fatigue_promotion_interval_frames": 3,
+    "cabin_interval_frames": 8,
+    "cabin_promotion_interval_frames": 8,
+    "support_promotion_seconds": 1.5,
+    "new_track_boost_seconds": 1.0,
+    "cabin_cache_ttl_seconds": 2.0
+  },
+  "plate_schedule": {
+    "lock_window_frames": 4,
+    "lock_min_same_text_count": 3,
+    "lock_min_avg_confidence": 0.85,
+    "lock_min_bbox_iou": 0.6,
+    "unlock_min_confidence": 0.70,
+    "locked_plate_interval_frames": 3,
+    "locked_ocr_interval_frames": 6
   },
   "vehicle_detector": {
     "model_path": "yolov8s.pt",
@@ -22,7 +38,7 @@
   "plate_detector": {
     "model_path": "artifacts/models/plate_detector/ready/license_plate_yolov8n.pt",
     "score_threshold": 0.22,
-    "image_size": 832
+    "image_size": 736
   },
   "driver_anchor": {
     "model_path": "artifacts/models/driver_anchor/insightface/models/buffalo_l/det_10g.onnx",
@@ -62,29 +78,82 @@
     "face_expand_ratio": 0.50,
     "smoothing_frames": 2
   },
+  "fatigue": {
+    "model_family": "mediapipe_face_landmarker",
+    "model_path": "artifacts/models/fatigue/mediapipe/face_landmarker.task",
+    "face_expand_ratio": 0.35,
+    "min_face_detection_confidence": 0.5,
+    "min_face_presence_confidence": 0.5,
+    "min_tracking_confidence": 0.5,
+    "eye_closed_threshold": 0.55,
+    "perclos_window_seconds": 5.0,
+    "yellow_perclos_threshold": 0.30,
+    "red_perclos_threshold": 0.35,
+    "yellow_closure_ms": 600,
+    "red_closure_ms": 800
+  },
+  "scene_geometry": {
+    "calibration_bootstrap_frames": 60,
+    "min_calibration_confidence": 0.55
+  },
+  "road_geometry_model": {
+    "model_family": "yolopv2",
+    "model_path": "artifacts/models/road_geometry/yolopv2.pt",
+    "image_size": 640,
+    "working_width": 1280,
+    "working_height": 720
+  },
+  "scene_geometry_v3": {
+    "calibration_bootstrap_frames": 60,
+    "min_calibration_confidence": 0.60,
+    "disagreement_threshold_deg": 18.0,
+    "scale_agreement_ratio": 0.15,
+    "gate_spacing_m": 3.0,
+    "cue_weights": {
+      "track_axis": 0.15,
+      "lane_axis": 0.35,
+      "road_edge_axis": 0.25,
+      "vp_axis": 0.15,
+      "cross_marking_axis": 0.10
+    }
+  },
+  "kinematics": {
+    "trajectory_history_frames": 24,
+    "speed_window_frames": 6,
+    "contact_point_window_frames": 3,
+    "speed_gate_stride_intervals": 3,
+    "required_adjacent_intervals": 1,
+    "reverse_longitudinal_tolerance_m": 0.15,
+    "min_gate_dt_s": 0.20,
+    "max_gate_dt_s": 5.0,
+    "speed_ema_alpha": 0.35,
+    "max_longitudinal_accel_mps2": 4.5,
+    "max_lateral_accel_mps2": 2.5
+  },
+  "derived_label_rules": {
+    "dangerous_driving_speed_threshold_kmh": 12.0
+  },
   "phone_detector": {
     "model_path": "artifacts/models/phone_detector/ultralytics/yolo26m.pt",
     "score_threshold": 0.40,
     "image_size": 640,
     "class_name": "cell phone",
     "required_hits": 1,
-    "window_frames": 4,
-    "behavior_threshold": 0.55
+    "window_frames": 4
   },
   "smoking_detector": {
-    "workspace": "cigarette-c6554",
-    "project": "cigarette-ghnlk",
-    "version": 3,
-    "confidence": 40,
-    "overlap": 30,
-    "api_url": "https://detect.roboflow.com",
-    "api_resolve": "detect.roboflow.com:443:3.169.85.85,detect.roboflow.com:443:3.169.85.22,detect.roboflow.com:443:3.169.85.89,detect.roboflow.com:443:3.169.85.3",
-    "verify_ssl": true
+    "model_family": "local_yolo",
+    "model_path": "artifacts/models/cigarette_detector/local/cigarette_full_clean_gpu_best.pt",
+    "score_threshold": 0.40,
+    "image_size": 512,
+    "required_hits": 2,
+    "window_frames": 3,
+    "roi_hold_frames": 2
   },
   "cabin_object_detector": {
     "model_path": "yolov8s-world.pt",
     "score_threshold": 0.18,
-    "image_size": 960,
+    "image_size": 768,
     "prompts": [
       "bottle",
       "cup",
@@ -153,16 +222,6 @@
     "bilateral_diameter": 5,
     "upscale_factor": 2.0,
     "window_frames": 7
-  },
-  "weaving": {
-    "window_frames": 12,
-    "direction_changes_min": 2,
-    "amplitude_ratio_min": 0.06,
-    "net_movement_ratio_min": 0.05,
-    "max_width_jitter": 0.08,
-    "lateral_approach_ratio_min": 0.15,
-    "width_growth_ratio_min": 0.30,
-    "velocity_sign_changes_min": 0
   },
   "debug": {
     "enabled": true,

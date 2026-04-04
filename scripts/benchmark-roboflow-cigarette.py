@@ -276,7 +276,6 @@ def _build_pipeline(config_path: Path) -> OfflinePipeline:
         phone_detector=None,
         smoking_detector=None,
         cabin_object_detector=_NoopCabinObjectDetector(),
-        behavior_model=None,
         ocr_model=None,
         qod_scorer=None,
         model_version="roboflow-cigarette-ab",

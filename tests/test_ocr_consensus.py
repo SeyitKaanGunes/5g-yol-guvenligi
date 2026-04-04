@@ -55,7 +55,6 @@ def _build_pipeline() -> OfflinePipeline:
         phone_detector=_StubPhoneDetector(),
         smoking_detector=_StubSmokingDetector(),
         cabin_object_detector=_StubCabinObjectDetector(),
-        behavior_model=_StubBehavior(),
         ocr_model=_StubOCR(),
         qod_scorer=QodScorer("configs/qod.yaml"),
         model_version="v1.2.0",

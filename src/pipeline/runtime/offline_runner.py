@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import statistics
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass
-import os
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
 
@@ -20,25 +20,36 @@ from pipeline.env import load_project_env
 from pipeline.runtime.cabin_objects import build_cabin_exclusion_regions
 from pipeline.runtime.cabin_objects import filter_cabin_object_detections
 from pipeline.runtime.components import (
-    BehaviorModel,
     BehaviorResult,
     DetectorModel,
     FaceAnchorModel,
     FaceOrientationResult,
+    MediaPipeFaceFatigueModel,
     FaceAnchorResult,
+    LocalSmokingDetectorModel,
     ObjectDetectionResult,
     PaddleOCROnnxModel,
     PhoneDetectorModel,
     PlateDetectorModel,
     OCRResult,
-    RoboflowSmokingDetectorModel,
     SixDRepNetFaceOrientationModel,
     YoloWorldCabinObjectModel,
 )
+from pipeline.runtime.fatigue import FatigueFrameMetrics, build_fatigue_state, update_fatigue_metrics, GREEN, YELLOW, RED
 from pipeline.runtime.face_orientation import classify_face_orientation, median_orientation
 from pipeline.runtime.qod import QodScorer
+from pipeline.runtime.scene_geometry_v2 import SceneCalibrationV2 as SceneCalibration, bootstrap_scene_calibration_v2 as bootstrap_scene_calibration
+from pipeline.runtime.speed_gates import (
+    SpeedGate,
+    SpeedGateMetrics as KinematicMetrics,
+    TrackGateState as TrackKinematicsState,
+    build_speed_gates,
+    build_track_gate_state as build_track_kinematics_state,
+    clear_track_gate_state as clear_track_kinematics_state,
+    update_track_speed_gates,
+)
 from pipeline.runtime.tracker import Track, TrackManager
-from pipeline.runtime.cigarette_debug import make_mouth_roi
+from pipeline.runtime.cigarette_debug import clip_bbox_to_region, make_mouth_roi
 from pipeline.schemas import BoundingBox
 from pipeline.schemas import EventRecord, EvidenceRecord, SupportingObjectRecord
 from pipeline.utils.hashing import sha256_frame
@@ -52,6 +63,7 @@ QOD_REASON_PRIORITY = {
     "low_plate_conf": 4,
     "high_blur": 5,
 }
+PLATE_QOD_REASONS = {"low_plate_conf", "small_plate", "ocr_instability"}
 
 
 @dataclass(slots=True)
@@ -60,6 +72,31 @@ class DriverAnchorState:
     face_confidence: float | None = None
     driver_roi_bbox: BoundingBox | None = None
     missing_frames: int = 0
+    smoking_roi_bbox: BoundingBox | None = None
+    smoking_missing_frames: int = 0
+
+
+@dataclass(slots=True)
+class PlateObservation:
+    text: str | None
+    confidence: float | None
+    bbox: BoundingBox | None
+
+
+@dataclass(slots=True)
+class PlateRuntimeState:
+    locked: bool = False
+    observations: deque[PlateObservation] = field(default_factory=lambda: deque(maxlen=4))
+    last_plate_bbox: BoundingBox | None = None
+    last_plate_conf: float | None = None
+    last_ocr_result: OCRResult | None = None
+
+
+@dataclass(slots=True)
+class CabinCacheState:
+    boxes: list[ObjectDetectionResult] = field(default_factory=list)
+    records: list[SupportingObjectRecord] = field(default_factory=list)
+    expires_at_ms: int = 0
 
 
 class OfflinePipeline:
@@ -71,11 +108,12 @@ class OfflinePipeline:
         phone_detector,  # noqa: ANN001
         smoking_detector,  # noqa: ANN001
         cabin_object_detector,  # noqa: ANN001
-        behavior_model,  # noqa: ANN001
         ocr_model,  # noqa: ANN001
         qod_scorer: QodScorer,
         model_version: str,
         face_orientation_model=None,  # noqa: ANN001
+        fatigue_model=None,  # noqa: ANN001
+        scene_calibration: SceneCalibration | None = None,
         sample_every_n_frames: int = 3,
         max_analyzed_tracks_per_frame: int = 3,
         ocr_stride: int = 2,
@@ -123,7 +161,25 @@ class OfflinePipeline:
         phone_required_hits: int = 2,
         phone_window_frames: int = 3,
         phone_confidence_threshold: float = 0.35,
-        phone_behavior_threshold: float = 0.55,
+        smoking_required_hits: int = 2,
+        smoking_window_frames: int = 3,
+        smoking_roi_hold_frames: int = 2,
+        face_orientation_interval_frames: int = 6,
+        face_orientation_promotion_interval_frames: int = 2,
+        fatigue_interval_frames: int = 3,
+        fatigue_promotion_interval_frames: int = 1,
+        cabin_interval_frames: int = 8,
+        cabin_promotion_interval_frames: int = 4,
+        support_promotion_seconds: float = 1.5,
+        new_track_boost_seconds: float = 1.0,
+        cabin_cache_ttl_seconds: float = 2.0,
+        plate_lock_window_frames: int = 4,
+        plate_lock_min_same_text_count: int = 3,
+        plate_lock_min_avg_confidence: float = 0.85,
+        plate_lock_min_bbox_iou: float = 0.6,
+        plate_unlock_min_confidence: float = 0.70,
+        locked_plate_interval_frames: int = 2,
+        locked_ocr_interval_frames: int = 4,
         cabin_disabled_labels: set[str] | None = None,
         cabin_exclusion_iou_threshold: float = 0.15,
         cabin_min_stable_frames: int = 1,
@@ -134,16 +190,25 @@ class OfflinePipeline:
         face_orientation_yaw_center_bias: float = 0.0,
         face_orientation_yaw_right_extra_threshold: float = 0.0,
         face_orientation_smoothing_frames: int = 2,
-        weaving_window_frames: int = 12,
-        weaving_direction_changes: int = 3,
-        weaving_amplitude_ratio: float = 0.08,
-        weaving_net_movement_ratio: float = 0.10,
-        weaving_max_width_jitter: float = 0.25,
-        weaving_lateral_approach_ratio: float = 0.45,
-        weaving_width_growth_ratio: float = 0.75,
-        weaving_velocity_sign_changes: int = 0,
+        fatigue_eye_closed_threshold: float = 0.55,
+        fatigue_perclos_window_seconds: float = 5.0,
+        fatigue_yellow_perclos_threshold: float = 0.30,
+        fatigue_red_perclos_threshold: float = 0.35,
+        fatigue_yellow_closure_ms: int = 600,
+        fatigue_red_closure_ms: int = 800,
+        trajectory_history_frames: int = 24,
+        speed_window_frames: int = 6,
+        contact_point_window_frames: int = 3,
+        speed_ema_alpha: float = 0.35,
+        max_longitudinal_accel_mps2: float = 4.5,
+        max_lateral_accel_mps2: float = 2.5,
+        speed_gate_stride_intervals: int = 3,
+        required_adjacent_intervals: int = 2,
+        reverse_longitudinal_tolerance_m: float = 0.15,
+        min_gate_dt_s: float = 0.20,
+        max_gate_dt_s: float = 5.0,
+        dangerous_driving_speed_threshold_kmh: float = 12.0,
         ocr_consensus_window_frames: int = 7,
-        behavior_clip_length: int = 8,
         min_vehicle_visible_ratio: float = 0.85,
     ) -> None:
         self.vehicle_detector = vehicle_detector
@@ -153,7 +218,15 @@ class OfflinePipeline:
         self.smoking_detector = smoking_detector
         self.cabin_object_detector = cabin_object_detector
         self.face_orientation_model = face_orientation_model
-        self.behavior_model = behavior_model
+        self.fatigue_model = fatigue_model
+        self.scene_calibration = scene_calibration or SceneCalibration(
+            ready=False,
+            confidence=0.0,
+            reason="no_scene_calibration",
+            sampled_frames=0,
+            track_point_count=0,
+            stripe_count=0,
+        )
         self.ocr_model = ocr_model
         self.qod_scorer = qod_scorer
         self.model_version = model_version
@@ -206,7 +279,25 @@ class OfflinePipeline:
         self.phone_required_hits = phone_required_hits
         self.phone_window_frames = phone_window_frames
         self.phone_confidence_threshold = phone_confidence_threshold
-        self.phone_behavior_threshold = phone_behavior_threshold
+        self.smoking_required_hits = max(1, int(smoking_required_hits))
+        self.smoking_window_frames = max(1, int(smoking_window_frames))
+        self.smoking_roi_hold_frames = max(0, int(smoking_roi_hold_frames))
+        self.face_orientation_interval_frames = max(1, int(face_orientation_interval_frames))
+        self.face_orientation_promotion_interval_frames = max(1, int(face_orientation_promotion_interval_frames))
+        self.fatigue_interval_frames = max(1, int(fatigue_interval_frames))
+        self.fatigue_promotion_interval_frames = max(1, int(fatigue_promotion_interval_frames))
+        self.cabin_interval_frames = max(1, int(cabin_interval_frames))
+        self.cabin_promotion_interval_frames = max(1, int(cabin_promotion_interval_frames))
+        self.support_promotion_seconds = float(support_promotion_seconds)
+        self.new_track_boost_seconds = float(new_track_boost_seconds)
+        self.cabin_cache_ttl_seconds = float(cabin_cache_ttl_seconds)
+        self.plate_lock_window_frames = max(1, int(plate_lock_window_frames))
+        self.plate_lock_min_same_text_count = max(1, int(plate_lock_min_same_text_count))
+        self.plate_lock_min_avg_confidence = float(plate_lock_min_avg_confidence)
+        self.plate_lock_min_bbox_iou = float(plate_lock_min_bbox_iou)
+        self.plate_unlock_min_confidence = float(plate_unlock_min_confidence)
+        self.locked_plate_interval_frames = max(1, int(locked_plate_interval_frames))
+        self.locked_ocr_interval_frames = max(1, int(locked_ocr_interval_frames))
         self.cabin_disabled_labels = cabin_disabled_labels or set()
         self.cabin_exclusion_iou_threshold = cabin_exclusion_iou_threshold
         self.cabin_min_stable_frames = cabin_min_stable_frames
@@ -217,24 +308,47 @@ class OfflinePipeline:
         self.face_orientation_yaw_center_bias = face_orientation_yaw_center_bias
         self.face_orientation_yaw_right_extra_threshold = face_orientation_yaw_right_extra_threshold
         self.face_orientation_smoothing_frames = max(1, int(face_orientation_smoothing_frames))
-        self.weaving_window_frames = weaving_window_frames
-        self.weaving_direction_changes = weaving_direction_changes
-        self.weaving_amplitude_ratio = weaving_amplitude_ratio
-        self.weaving_net_movement_ratio = weaving_net_movement_ratio
-        self.weaving_max_width_jitter = weaving_max_width_jitter
-        self.weaving_lateral_approach_ratio = weaving_lateral_approach_ratio
-        self.weaving_width_growth_ratio = weaving_width_growth_ratio
-        self.weaving_velocity_sign_changes = weaving_velocity_sign_changes
+        self.fatigue_eye_closed_threshold = fatigue_eye_closed_threshold
+        self.fatigue_perclos_window_seconds = fatigue_perclos_window_seconds
+        self.fatigue_yellow_perclos_threshold = fatigue_yellow_perclos_threshold
+        self.fatigue_red_perclos_threshold = fatigue_red_perclos_threshold
+        self.fatigue_yellow_closure_ms = fatigue_yellow_closure_ms
+        self.fatigue_red_closure_ms = fatigue_red_closure_ms
+        self.trajectory_history_frames = max(2, int(trajectory_history_frames))
+        self.speed_window_frames = max(1, int(speed_window_frames))
+        self.contact_point_window_frames = max(1, int(contact_point_window_frames))
+        self.speed_ema_alpha = float(speed_ema_alpha)
+        self.max_longitudinal_accel_mps2 = float(max_longitudinal_accel_mps2)
+        self.max_lateral_accel_mps2 = float(max_lateral_accel_mps2)
+        self.speed_gate_stride_intervals = max(1, int(speed_gate_stride_intervals))
+        self.required_adjacent_intervals = max(1, int(required_adjacent_intervals))
+        self.reverse_longitudinal_tolerance_m = float(reverse_longitudinal_tolerance_m)
+        self.min_gate_dt_s = float(min_gate_dt_s)
+        self.max_gate_dt_s = float(max_gate_dt_s)
+        self.dangerous_driving_speed_threshold_kmh = float(dangerous_driving_speed_threshold_kmh)
         self.ocr_consensus_window_frames = ocr_consensus_window_frames
-        self.behavior_clip_length = behavior_clip_length
         self.min_vehicle_visible_ratio = min_vehicle_visible_ratio
         self.phone_history: dict[str, deque[bool]] = {}
+        self.smoking_history: dict[str, deque[bool]] = {}
         self.cabin_label_streaks: dict[tuple[str, str], int] = {}
         self.face_orientation_history: dict[str, deque] = {}
+        self.face_orientation_cache: dict[str, tuple[str, FaceOrientationResult]] = {}
+        self.fatigue_state: dict[str, object] = {}
+        self.fatigue_cache: dict[str, FatigueFrameMetrics] = {}
+        self.cabin_cache: dict[str, CabinCacheState] = {}
+        self.support_promotion_until: dict[str, int] = {}
+        self.plate_runtime_state: dict[str, PlateRuntimeState] = {}
+        self.fatigue_metrics: list[dict[str, object]] = []
+        self.trajectory_metrics: list[dict[str, object]] = []
+        self.speed_metrics: list[dict[str, object]] = []
+        self.kinematics_state: dict[str, TrackKinematicsState] = {}
+        self.speed_gates: list[SpeedGate] = build_speed_gates(
+            self.scene_calibration,
+            gate_stride_intervals=self.speed_gate_stride_intervals,
+            min_gate_count=2,
+        )
         self.ocr_history: dict[str, deque[OCRResult]] = {}
         self.anchor_state: dict[str, DriverAnchorState] = {}
-        self.weaving_history: dict[str, deque[tuple[float, float, float]]] = {}
-        self.behavior_frame_history: dict[str, deque[np.ndarray]] = {}
         self.track_sample_counts: dict[str, int] = {}
         self.annotated_frames: list[np.ndarray] = []
         self.plate_regex = re.compile(r"^[0-9]{2}[A-Z]{1,3}[0-9]{2,4}$")
@@ -304,6 +418,59 @@ class OfflinePipeline:
             velocity_px=track.velocity_px,
             state=track.state,
             updated_in_frame=track.updated_in_frame,
+        )
+
+    def _world_segment_to_image(
+        self,
+        *,
+        start_world: tuple[float, float],
+        end_world: tuple[float, float],
+    ) -> tuple[tuple[int, int], tuple[int, int]] | None:
+        start = self.scene_calibration.project_world_point(start_world[0], start_world[1])
+        end = self.scene_calibration.project_world_point(end_world[0], end_world[1])
+        if start is None or end is None:
+            return None
+        return (
+            (int(round(start[0])), int(round(start[1]))),
+            (int(round(end[0])), int(round(end[1]))),
+        )
+
+    def _image_direction_segment(
+        self,
+        center: tuple[float, float],
+        direction: tuple[float, float],
+        *,
+        span_px: float,
+    ) -> tuple[tuple[int, int], tuple[int, int]] | None:
+        direction_vec = np.asarray(direction, dtype=np.float32)
+        norm = float(np.linalg.norm(direction_vec))
+        if norm <= 1e-6:
+            return None
+        direction_vec = direction_vec / norm
+        center_vec = np.asarray(center, dtype=np.float32)
+        start = center_vec - (direction_vec * float(span_px))
+        end = center_vec + (direction_vec * float(span_px))
+        return (
+            (int(round(start[0])), int(round(start[1]))),
+            (int(round(end[0])), int(round(end[1]))),
+        )
+
+    def _lateral_extent_m(self) -> float:
+        lateral_values = [
+            abs(value)
+            for value in (self.scene_calibration.track_lateral_min_m, self.scene_calibration.track_lateral_max_m)
+            if value is not None
+        ]
+        base_extent = max(lateral_values, default=0.0)
+        return max(2.5, base_extent + 0.75)
+
+    def _speed_gate_line_segment(self, gate: SpeedGate) -> tuple[tuple[int, int], tuple[int, int]] | None:
+        if self.scene_calibration.stripe_direction is not None:
+            return self._image_direction_segment(gate.image_point, self.scene_calibration.stripe_direction, span_px=520.0)
+        lateral_extent = self._lateral_extent_m()
+        return self._world_segment_to_image(
+            start_world=(-lateral_extent, gate.longitudinal_m),
+            end_world=(lateral_extent, gate.longitudinal_m),
         )
 
     def _vehicle_near_edge(
@@ -486,13 +653,151 @@ class OfflinePipeline:
         )
 
     def _clear_anchor_dependent_state(self, track_id: str) -> None:
-        behavior_buffer = self.behavior_frame_history.get(track_id)
-        if behavior_buffer is not None:
-            behavior_buffer.clear()
         phone_history = self.phone_history.get(track_id)
         if phone_history is not None:
             phone_history.clear()
+        self.face_orientation_cache.pop(track_id, None)
         self.face_orientation_history.pop(track_id, None)
+        self.fatigue_cache.pop(track_id, None)
+        self.fatigue_state.pop(track_id, None)
+
+    def _clear_track_runtime_state(self, track_id: str) -> None:
+        self._clear_anchor_dependent_state(track_id)
+        smoking_history = self.smoking_history.get(track_id)
+        if smoking_history is not None:
+            smoking_history.clear()
+        anchor_state = self.anchor_state.get(track_id)
+        if anchor_state is not None:
+            anchor_state.smoking_roi_bbox = None
+            anchor_state.smoking_missing_frames = 0
+        self.cabin_cache.pop(track_id, None)
+        self.support_promotion_until.pop(track_id, None)
+        self.plate_runtime_state.pop(track_id, None)
+        self.ocr_history.pop(track_id, None)
+        kinematics_state = self.kinematics_state.get(track_id)
+        if kinematics_state is not None:
+            clear_track_kinematics_state(kinematics_state)
+
+    def _compute_duration_frames(self, duration_seconds: float, sampled_frame_ms: int) -> int:
+        if sampled_frame_ms <= 0:
+            return 1
+        return max(1, int(np.ceil((duration_seconds * 1000.0) / float(sampled_frame_ms))))
+
+    def _support_interval_frames(
+        self,
+        *,
+        track_id: str,
+        sample_count: int,
+        normal_interval: int,
+        promoted_interval: int,
+        new_track_boost_frames: int,
+    ) -> int:
+        if sample_count <= 1:
+            return 1
+        promoted_until = self.support_promotion_until.get(track_id, 0)
+        if sample_count <= new_track_boost_frames or sample_count <= promoted_until:
+            return max(1, promoted_interval)
+        return max(1, normal_interval)
+
+    def _should_run_support_signal(
+        self,
+        *,
+        track_id: str,
+        sample_count: int,
+        normal_interval: int,
+        promoted_interval: int,
+        new_track_boost_frames: int,
+    ) -> bool:
+        interval = self._support_interval_frames(
+            track_id=track_id,
+            sample_count=sample_count,
+            normal_interval=normal_interval,
+            promoted_interval=promoted_interval,
+            new_track_boost_frames=new_track_boost_frames,
+        )
+        return sample_count <= 1 or ((sample_count - 1) % interval == 0)
+
+    def _plate_state(self, track_id: str) -> PlateRuntimeState:
+        state = self.plate_runtime_state.get(track_id)
+        if state is None:
+            state = PlateRuntimeState(observations=deque(maxlen=self.plate_lock_window_frames))
+            self.plate_runtime_state[track_id] = state
+        return state
+
+    def _update_plate_lock_state(
+        self,
+        *,
+        track_id: str,
+        plate_bbox: BoundingBox | None,
+        ocr_result: OCRResult,
+        force_fast_mode: bool = False,
+    ) -> None:
+        state = self._plate_state(track_id)
+        state.observations.append(
+            PlateObservation(
+                text=ocr_result.text,
+                confidence=ocr_result.confidence,
+                bbox=plate_bbox,
+            )
+        )
+        state.last_plate_bbox = plate_bbox
+        state.last_plate_conf = ocr_result.confidence
+        state.last_ocr_result = OCRResult(
+            text=ocr_result.text,
+            confidence=ocr_result.confidence,
+            bbox=plate_bbox,
+        )
+        if force_fast_mode:
+            state.locked = False
+            return
+        if ocr_result.text is None or ocr_result.confidence is None or ocr_result.confidence < self.plate_unlock_min_confidence:
+            state.locked = False
+            return
+        observations = list(state.observations)[-self.plate_lock_window_frames:]
+        matching = [item for item in observations if item.text == ocr_result.text and item.confidence is not None]
+        if len(matching) < self.plate_lock_min_same_text_count:
+            state.locked = False
+            return
+        avg_conf = statistics.fmean(float(item.confidence) for item in matching if item.confidence is not None)
+        if avg_conf < self.plate_lock_min_avg_confidence:
+            state.locked = False
+            return
+        matching_boxes = [item.bbox for item in matching if item.bbox is not None]
+        if len(matching_boxes) >= 2:
+            min_iou = min(
+                self._iou(first, second)
+                for first, second in zip(matching_boxes, matching_boxes[1:], strict=False)
+            )
+            if min_iou < self.plate_lock_min_bbox_iou:
+                state.locked = False
+                return
+        state.locked = True
+
+    def _should_run_plate_detector(
+        self,
+        *,
+        track_id: str,
+        sample_count: int,
+    ) -> bool:
+        state = self._plate_state(track_id)
+        if state.last_plate_bbox is None:
+            return True
+        if not state.locked:
+            return True
+        return ((sample_count - 1) % self.locked_plate_interval_frames) == 0
+
+    def _should_run_ocr(
+        self,
+        *,
+        track_id: str,
+        sample_count: int,
+    ) -> bool:
+        state = self._plate_state(track_id)
+        if state.last_ocr_result is None:
+            return True
+        if not state.locked:
+            return (sample_count % max(1, self.ocr_stride)) == 0 or track_id not in self.ocr_history
+        return ((sample_count - 1) % self.locked_ocr_interval_frames) == 0
 
     def _resolve_driver_anchor(
         self,
@@ -547,16 +852,33 @@ class OfflinePipeline:
         self,
         track_id: str,
         phone_boxes: list[ObjectDetectionResult],
-    ) -> tuple[bool, list[SupportingObjectRecord]]:
+    ) -> tuple[bool, list[SupportingObjectRecord], float]:
         history = self.phone_history.setdefault(track_id, deque(maxlen=self.phone_window_frames))
         current_phone = any(box.confidence >= self.phone_confidence_threshold for box in phone_boxes)
         history.append(current_phone)
         strong_phone = sum(1 for flag in history if flag) >= self.phone_required_hits
+        max_confidence = max((box.confidence for box in phone_boxes), default=0.0)
         records = [
             SupportingObjectRecord(label=box.label, confidence=box.confidence, bbox=box.bbox)
             for box in phone_boxes
         ]
-        return strong_phone, records
+        return strong_phone, records, max_confidence
+
+    def _update_smoking_evidence(
+        self,
+        track_id: str,
+        smoking_boxes: list[ObjectDetectionResult],
+    ) -> tuple[bool, list[SupportingObjectRecord], float]:
+        history = self.smoking_history.setdefault(track_id, deque(maxlen=self.smoking_window_frames))
+        current_smoking = bool(smoking_boxes)
+        history.append(current_smoking)
+        strong_smoking = sum(1 for flag in history if flag) >= self.smoking_required_hits
+        max_confidence = max((box.confidence for box in smoking_boxes), default=0.0)
+        records = [
+            SupportingObjectRecord(label=box.label, confidence=box.confidence, bbox=box.bbox)
+            for box in smoking_boxes
+        ]
+        return strong_smoking, (records if strong_smoking else []), max_confidence
 
     def _detect_cabin_supporting_objects(
         self,
@@ -608,10 +930,6 @@ class OfflinePipeline:
         ]
         return stable_boxes, records
 
-    def _phone_evidence_recent(self, track_id: str) -> bool:
-        history = self.phone_history.get(track_id)
-        return bool(history) and any(history)
-
     def _predict_face_orientation(
         self,
         *,
@@ -647,6 +965,90 @@ class OfflinePipeline:
         )
         return label, smoothed_orientation
 
+    def _predict_fatigue_metrics(
+        self,
+        *,
+        track_id: str,
+        frame: np.ndarray,
+        face_anchor_bbox: BoundingBox | None,
+        vehicle_bbox: BoundingBox | None,
+        timestamp_ms: int,
+        sampled_frame_ms: int,
+        perclos_window_frames: int,
+    ) -> FatigueFrameMetrics | None:
+        if self.fatigue_model is None or face_anchor_bbox is None or vehicle_bbox is None:
+            self.fatigue_state.pop(track_id, None)
+            return None
+        prediction = self.fatigue_model.predict_face(
+            frame,
+            face_anchor_bbox,
+            timestamp_ms=timestamp_ms,
+            region_bbox=vehicle_bbox,
+        )
+        state = self.fatigue_state.setdefault(track_id, build_fatigue_state(perclos_window_frames))
+        return update_fatigue_metrics(
+            state,
+            face_present=prediction is not None and prediction.face_present,
+            eye_closed_left=prediction.eye_closed_left if prediction is not None else 0.0,
+            eye_closed_right=prediction.eye_closed_right if prediction is not None else 0.0,
+            eye_closed_threshold=self.fatigue_eye_closed_threshold,
+            frame_step_ms=sampled_frame_ms,
+            yellow_perclos_threshold=self.fatigue_yellow_perclos_threshold,
+            red_perclos_threshold=self.fatigue_red_perclos_threshold,
+            yellow_closure_ms=self.fatigue_yellow_closure_ms,
+            red_closure_ms=self.fatigue_red_closure_ms,
+        )
+
+    def _predict_kinematics(
+        self,
+        *,
+        track_id: str,
+        vehicle_bbox: BoundingBox | None,
+        timestamp_ms: int,
+    ) -> KinematicMetrics:
+        if vehicle_bbox is None:
+            state = self.kinematics_state.get(track_id)
+            if state is not None:
+                clear_track_kinematics_state(state)
+            return KinematicMetrics(
+                valid=False,
+                speed_valid=False,
+                speed_status="suppressed_low_reliability",
+                calibration_confidence=float(self.scene_calibration.confidence),
+                image_point=(0, 0),
+                image_trail=[],
+                world_point_m=None,
+                heading_deg=None,
+                speed_kmh=None,
+                gate_id=None,
+                trajectory_reason="missing_vehicle_bbox",
+            )
+        state = self.kinematics_state.setdefault(
+            track_id,
+            build_track_kinematics_state(
+                trajectory_history_frames=self.trajectory_history_frames,
+                speed_window_frames=self.speed_window_frames,
+                contact_point_window_frames=self.contact_point_window_frames,
+            ),
+        )
+        image_point = (
+            (vehicle_bbox.x_min + vehicle_bbox.x_max) / 2.0,
+            float(vehicle_bbox.y_max),
+        )
+        return update_track_speed_gates(
+            state,
+            calibration=self.scene_calibration,
+            gates=self.speed_gates,
+            image_point=image_point,
+            timestamp_ms=timestamp_ms,
+            speed_ema_alpha=self.speed_ema_alpha,
+            max_longitudinal_accel_kmh_per_s=self.max_longitudinal_accel_mps2 * 3.6,
+            required_adjacent_intervals=self.required_adjacent_intervals,
+            reverse_longitudinal_tolerance_m=self.reverse_longitudinal_tolerance_m,
+            min_gate_dt_s=self.min_gate_dt_s,
+            max_gate_dt_s=self.max_gate_dt_s,
+        )
+
     def _phone_search_roi(
         self,
         driver_roi_bbox: BoundingBox | None,
@@ -673,13 +1075,41 @@ class OfflinePipeline:
 
     def _smoking_search_roi(
         self,
+        track_id: str,
         face_bbox: BoundingBox | None,
-        vehicle_bbox: BoundingBox,
+        face_direction: str | None,
+        vehicle_bbox: BoundingBox | None,
         frame_shape: tuple[int, int, int] | tuple[int, int],
-    ) -> BoundingBox | None:
-        if face_bbox is None:
-            return None
-        return make_mouth_roi(face_bbox, region_bbox=vehicle_bbox, frame_shape=frame_shape)
+    ) -> tuple[BoundingBox | None, list[str]]:
+        tags: list[str] = []
+        state = self.anchor_state.setdefault(track_id, DriverAnchorState())
+        if vehicle_bbox is None:
+            state.smoking_roi_bbox = None
+            state.smoking_missing_frames = 0
+            return None, tags
+        if face_bbox is not None:
+            smoking_roi = make_mouth_roi(
+                face_bbox,
+                face_direction=face_direction,
+                region_bbox=vehicle_bbox,
+                frame_shape=frame_shape,
+            )
+            state.smoking_roi_bbox = smoking_roi
+            state.smoking_missing_frames = 0
+            return smoking_roi, tags
+        if state.smoking_roi_bbox is not None and state.smoking_missing_frames < self.smoking_roi_hold_frames:
+            held_roi = clip_bbox_to_region(state.smoking_roi_bbox, vehicle_bbox, frame_shape)
+            if (held_roi.x_max - held_roi.x_min) < 12 or (held_roi.y_max - held_roi.y_min) < 12:
+                state.smoking_roi_bbox = None
+                state.smoking_missing_frames = 0
+                return None, tags
+            state.smoking_roi_bbox = held_roi
+            state.smoking_missing_frames += 1
+            tags.append("smoking_roi_held")
+            return held_roi, tags
+        state.smoking_roi_bbox = None
+        state.smoking_missing_frames = 0
+        return None, tags
 
     def _consensus_ocr(self, track_id: str, ocr_result: OCRResult) -> tuple[OCRResult, bool]:
         history = self.ocr_history.setdefault(track_id, deque(maxlen=self.ocr_consensus_window_frames))
@@ -698,114 +1128,19 @@ class OfflinePipeline:
         best_confidence = float(statistics.fmean(grouped[best_text]))
         return OCRResult(text=best_text, confidence=best_confidence, bbox=ocr_result.bbox), unstable
 
-    def _unsafe_weaving(
-        self,
-        track_id: str,
-        track: Track,
-        frame_width: int,
-    ) -> tuple[bool, float]:
-        history = self.weaving_history.setdefault(track_id, deque(maxlen=self.weaving_window_frames))
-        bbox_width = float(track.bbox.x_max - track.bbox.x_min)
-        bbox_height = float(track.bbox.y_max - track.bbox.y_min)
-        history.append((track.center_x, bbox_width, bbox_height))
-        if len(history) < max(6, self.weaving_window_frames // 2):
-            return False, 0.0
-        centers = [item[0] for item in history]
-        widths = [item[1] for item in history]
-        sample_axis = np.arange(len(centers), dtype=np.float32)
-        trend_coefficients = np.polyfit(sample_axis, np.array(centers, dtype=np.float32), 1)
-        trend = np.polyval(trend_coefficients, sample_axis)
-        residuals = [float(center - trend[index]) for index, center in enumerate(centers)]
-        residual_smoothed: list[float] = []
-        for index in range(len(residuals)):
-            window = residuals[max(0, index - 1):min(len(residuals), index + 2)]
-            residual_smoothed.append(float(statistics.median(window)))
-        deltas = [
-            residual_smoothed[index + 1] - residual_smoothed[index]
-            for index in range(len(residual_smoothed) - 1)
-        ]
-        direction_changes = 0
-        last_sign = 0
-        for delta in deltas:
-            sign = 1 if delta > 0.8 else -1 if delta < -0.8 else 0
-            if sign == 0:
-                continue
-            if last_sign != 0 and sign != last_sign:
-                direction_changes += 1
-            last_sign = sign
-        amplitude_ratio = (max(residual_smoothed) - min(residual_smoothed)) / max(1.0, float(frame_width))
-        net_movement_ratio = abs(residual_smoothed[-1] - residual_smoothed[0]) / max(1.0, float(frame_width))
-        raw_net_movement_ratio = abs(centers[-1] - centers[0]) / max(1.0, float(frame_width))
-        width_mean = statistics.fmean(widths)
-        width_changes = [widths[index + 1] - widths[index] for index in range(len(widths) - 1)]
-        width_change_median = statistics.median(width_changes) if width_changes else 0.0
-        width_jitter = (
-            statistics.median(abs(change - width_change_median) for change in width_changes) / max(1.0, width_mean)
-            if width_changes
-            else 0.0
-        )
-        oscillation_triggered = (
-            direction_changes >= self.weaving_direction_changes
-            and amplitude_ratio >= self.weaving_amplitude_ratio
-            and net_movement_ratio >= self.weaving_net_movement_ratio
-            and width_jitter < self.weaving_max_width_jitter
-        )
-        velocities = [centers[index + 1] - centers[index] for index in range(len(centers) - 1)]
-        velocity_sign_changes = 0
-        velocity_last_sign = 0
-        for velocity in velocities:
-            velocity_sign = 1 if velocity > 2.0 else -1 if velocity < -2.0 else 0
-            if velocity_sign == 0:
-                continue
-            if velocity_last_sign != 0 and velocity_sign != velocity_last_sign:
-                velocity_sign_changes += 1
-            velocity_last_sign = velocity_sign
-        width_growth_ratio = max(0.0, (widths[-1] - widths[0]) / max(1.0, widths[0]))
-        lateral_approach_triggered = (
-            raw_net_movement_ratio >= self.weaving_lateral_approach_ratio
-            and width_growth_ratio >= self.weaving_width_growth_ratio
-            and width_jitter < self.weaving_max_width_jitter
-        )
-        triggered = oscillation_triggered or lateral_approach_triggered
-        confidence = min(
-            1.0,
-            (direction_changes / max(1.0, float(self.weaving_direction_changes + 1)))
-            + amplitude_ratio
-            + net_movement_ratio
-            - (0.5 * width_jitter),
-        )
-        if lateral_approach_triggered:
-            confidence = max(
-                confidence,
-                min(
-                    1.0,
-                    raw_net_movement_ratio
-                    + (0.35 * width_growth_ratio)
-                    + (velocity_sign_changes / max(1.0, float(self.weaving_velocity_sign_changes + 1)))
-                    - (0.5 * width_jitter),
-                ),
-            )
-        return triggered, max(0.0, confidence)
-
     def _final_behavior(
         self,
-        base_behavior: BehaviorResult,
         *,
-        weaving_triggered: bool,
-        weaving_conf: float,
         strong_phone: bool,
-        phone_evidence_recent: bool,
+        phone_conf: float,
         smoking_detected: bool,
         smoking_conf: float,
     ) -> BehaviorResult:
-        phone_candidate = base_behavior.label == "phone_call" and base_behavior.confidence >= self.phone_behavior_threshold
-        if strong_phone or phone_candidate:
-            return BehaviorResult(label="phone_call", confidence=max(base_behavior.confidence, 0.8))
+        if strong_phone:
+            return BehaviorResult(label="phone_call", confidence=max(phone_conf, self.phone_confidence_threshold))
         if smoking_detected:
             return BehaviorResult(label="smoking", confidence=max(smoking_conf, 0.55))
-        if weaving_triggered and not phone_evidence_recent:
-            return BehaviorResult(label="unsafe_weaving", confidence=max(weaving_conf, base_behavior.confidence))
-        return BehaviorResult(label="normal", confidence=base_behavior.confidence if base_behavior.label == "normal" else 0.0)
+        return BehaviorResult(label="normal", confidence=0.0)
 
     def _rank_active_tracks(self, active_tracks: list[Track]) -> list[Track]:
         return sorted(
@@ -824,10 +1159,11 @@ class OfflinePipeline:
     def _build_explanation_tags(
         self,
         behavior_label: str,
-        weaving_triggered: bool,
         qod_reason: str,
         driver_anchor_tags: list[str],
         face_orientation_label: str | None,
+        fatigue_metrics: FatigueFrameMetrics | None,
+        kinematic_metrics: KinematicMetrics | None,
         direct_phone: bool,
         direct_cigarette: bool,
         inactive_present: bool,
@@ -838,12 +1174,25 @@ class OfflinePipeline:
             tags.append(f"face_dir:{face_orientation_label}")
             if face_orientation_label in {"sol", "sag"}:
                 tags.append("driver_attention_off_center")
+        if fatigue_metrics is not None and fatigue_metrics.face_present:
+            tags.append(f"fatigue:{fatigue_metrics.severity}")
+            if fatigue_metrics.severity in {YELLOW, RED}:
+                tags.append("driver_eye_fatigue_risk")
+        if kinematic_metrics is not None:
+            if kinematic_metrics.valid:
+                tags.append("trajectory:valid")
+            elif kinematic_metrics.trajectory_reason is not None:
+                tags.append(f"trajectory:suppressed_{kinematic_metrics.trajectory_reason}")
+            if kinematic_metrics.speed_valid:
+                tags.append("speed:valid")
+            elif kinematic_metrics.speed_status == "warming_up":
+                tags.append("speed:warming_up")
+            elif kinematic_metrics.speed_status:
+                tags.append(f"speed:{kinematic_metrics.speed_status}")
         if direct_phone:
             tags.append("direct_cell_phone")
         if direct_cigarette:
             tags.append("direct_cigarette")
-        if weaving_triggered:
-            tags.append("trajectory_weaving")
         if inactive_present:
             tags.append("inactive_background_vehicle")
         if qod_reason != "none":
@@ -852,6 +1201,49 @@ class OfflinePipeline:
         for tag in tags:
             if tag not in deduped:
                 deduped.append(tag)
+        return deduped
+
+    def _build_derived_labels(
+        self,
+        *,
+        behavior_label: str,
+        face_orientation_label: str | None,
+        fatigue_metrics: FatigueFrameMetrics | None,
+        kinematic_metrics: KinematicMetrics | None,
+        supporting_objects: list[ObjectDetectionResult],
+    ) -> list[str]:
+        labels: list[str] = []
+        cabin_labels = sorted({obj.label for obj in supporting_objects if obj.label.startswith("cabin:")})
+        cabin_distraction_present = bool(cabin_labels)
+        attention_off_center = face_orientation_label in {"sol", "sag"}
+        fatigue_risk = fatigue_metrics is not None and fatigue_metrics.severity in {YELLOW, RED}
+        speed_risk = (
+            kinematic_metrics is not None
+            and kinematic_metrics.speed_valid
+            and kinematic_metrics.speed_kmh is not None
+            and float(kinematic_metrics.speed_kmh) >= self.dangerous_driving_speed_threshold_kmh
+        )
+        direct_behavior_distraction = behavior_label in {"phone_call", "smoking"}
+
+        if behavior_label != "normal":
+            labels.append(behavior_label)
+        if cabin_distraction_present:
+            labels.append("cabin_distraction_present")
+            labels.extend(cabin_labels)
+        if attention_off_center:
+            labels.append("driver_attention_off_center")
+        if fatigue_risk:
+            labels.append("driver_eye_fatigue_risk")
+        if speed_risk and (cabin_distraction_present or attention_off_center or fatigue_risk or direct_behavior_distraction):
+            labels.append("dangerous_driving")
+        if kinematic_metrics is not None and kinematic_metrics.speed_valid and kinematic_metrics.speed_kmh is not None:
+            labels.append(f"speed_kmh:{kinematic_metrics.speed_kmh:.1f}")
+        deduped: list[str] = []
+        for label in labels:
+            if label not in deduped:
+                deduped.append(label)
+        if not deduped:
+            deduped.append("normal")
         return deduped
 
     def _draw_annotation(
@@ -867,13 +1259,30 @@ class OfflinePipeline:
         supporting_objects_by_track: dict[str, list[ObjectDetectionResult]],
         explanation_tags_by_track: dict[str, list[str]],
         face_orientation_by_track: dict[str, tuple[str, FaceOrientationResult]] | None = None,
+        fatigue_by_track: dict[str, FatigueFrameMetrics] | None = None,
+        kinematics_by_track: dict[str, KinematicMetrics] | None = None,
     ) -> np.ndarray:
         annotated = frame.copy()
         face_orientation_by_track = face_orientation_by_track or {}
+        fatigue_by_track = fatigue_by_track or {}
+        kinematics_by_track = kinematics_by_track or {}
+        interesting_track_ids = {
+            track_id
+            for track_id, event in frame_events.items()
+            if event.qod_state == "active" or event.behavior_label != "normal"
+        }
         plate_color = (0, 165, 255)
         driver_roi_color = (255, 255, 0)
         face_color = (255, 0, 0)
         face_orientation_color = (0, 215, 255)
+        trajectory_color = (0, 255, 255)
+        speed_color = (32, 224, 32)
+        speed_gate_color = (0, 255, 255)
+        fatigue_colors = {
+            GREEN: (0, 255, 0),
+            YELLOW: (0, 215, 255),
+            RED: (0, 0, 255),
+        }
         support_colors = {
             "cell phone": (255, 0, 255),
             "cigarette": (0, 0, 255),
@@ -887,6 +1296,29 @@ class OfflinePipeline:
             "inactive_stationary": (128, 128, 128),
             "candidate": (0, 215, 255),
         }
+        if self.debug_enabled and self.speed_gates:
+            for gate in self.speed_gates:
+                gate_segment = self._speed_gate_line_segment(gate)
+                if gate_segment is None:
+                    continue
+                cv2.line(
+                    annotated,
+                    gate_segment[0],
+                    gate_segment[1],
+                    speed_gate_color,
+                    2,
+                    cv2.LINE_AA,
+                )
+                cv2.putText(
+                    annotated,
+                    f"gate:{gate.gate_id}",
+                    (gate_segment[0][0], max(20, gate_segment[0][1] - 10)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    small_label_scale,
+                    speed_gate_color,
+                    label_thickness,
+                    cv2.LINE_AA,
+                )
         for track in visible_tracks:
             color = state_colors.get(track.state, (255, 255, 255))
             cv2.rectangle(
@@ -910,6 +1342,58 @@ class OfflinePipeline:
                 label_thickness,
                 cv2.LINE_AA,
             )
+            if track.track_id in kinematics_by_track:
+                metrics = kinematics_by_track[track.track_id]
+                if metrics.valid:
+                    if len(metrics.image_trail) >= 2:
+                        cv2.polylines(
+                            annotated,
+                            [np.asarray(metrics.image_trail, dtype=np.int32)],
+                            False,
+                            trajectory_color,
+                            2,
+                            cv2.LINE_AA,
+                        )
+                    if metrics.speed_valid and metrics.speed_kmh is not None:
+                        speed_text = f"spd:{metrics.speed_kmh:.1f}km/h"
+                    elif metrics.speed_status == "warming_up":
+                        speed_text = "spd:warming_up"
+                    else:
+                        speed_text = f"spd:{metrics.speed_status}"
+                    gate_text = f"gate:{metrics.gate_id}" if metrics.gate_id is not None else "gate:--"
+                    conf_text = f"conf:{metrics.calibration_confidence:.2f}"
+                    cv2.putText(
+                        annotated,
+                        f"{speed_text} {gate_text} {conf_text}",
+                        (track.bbox.x_min, min(frame.shape[0] - 36, track.bbox.y_max + 24)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        small_label_scale,
+                        speed_color,
+                        label_thickness,
+                        cv2.LINE_AA,
+                    )
+                elif metrics.speed_status == "suppressed_low_calibration":
+                    cv2.putText(
+                        annotated,
+                        "speed:suppressed_low_calibration",
+                        (track.bbox.x_min, min(frame.shape[0] - 12, track.bbox.y_max + 24)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        small_label_scale,
+                        trajectory_color,
+                        label_thickness,
+                        cv2.LINE_AA,
+                    )
+                elif metrics.speed_status:
+                    cv2.putText(
+                        annotated,
+                        f"speed:{metrics.speed_status}",
+                        (track.bbox.x_min, min(frame.shape[0] - 12, track.bbox.y_max + 24)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        small_label_scale,
+                        trajectory_color,
+                        label_thickness,
+                        cv2.LINE_AA,
+                    )
             if event is not None and event.plate_bbox is not None:
                 cv2.rectangle(
                     annotated,
@@ -941,7 +1425,7 @@ class OfflinePipeline:
                         cv2.LINE_AA,
                     )
         for track_id, driver_roi_bbox in driver_roi_by_track.items():
-            if not self.draw_driver_roi:
+            if not self.draw_driver_roi or track_id not in interesting_track_ids:
                 continue
             cv2.rectangle(
                 annotated,
@@ -961,6 +1445,12 @@ class OfflinePipeline:
                 cv2.LINE_AA,
             )
         for track_id, face_anchor_bbox in face_anchor_by_track.items():
+            if (
+                track_id not in interesting_track_ids
+                and track_id not in face_orientation_by_track
+                and track_id not in fatigue_by_track
+            ):
+                continue
             cv2.rectangle(
                 annotated,
                 (face_anchor_bbox.x_min, face_anchor_bbox.y_min),
@@ -978,15 +1468,25 @@ class OfflinePipeline:
                 label_thickness,
                 cv2.LINE_AA,
             )
+            face_status_text = None
+            face_status_color = face_orientation_color
             if track_id in face_orientation_by_track:
                 face_dir, orientation = face_orientation_by_track[track_id]
+                face_status_text = f"face:{face_dir} yaw:{orientation.yaw:.1f}"
+            if track_id in fatigue_by_track:
+                fatigue_metrics = fatigue_by_track[track_id]
+                fatigue_color = fatigue_colors.get(fatigue_metrics.severity, (0, 255, 0))
+                fatigue_text = f"fatigue:{fatigue_metrics.severity}"
+                face_status_text = f"{face_status_text} {fatigue_text}" if face_status_text else fatigue_text
+                face_status_color = fatigue_color if face_status_text == fatigue_text else face_status_color
+            if face_status_text is not None:
                 cv2.putText(
                     annotated,
-                    f"face_dir:{face_dir} yaw:{orientation.yaw:.1f}",
+                    face_status_text,
                     (face_anchor_bbox.x_min, max(42, face_anchor_bbox.y_min - 32)),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     small_label_scale,
-                    face_orientation_color,
+                    face_status_color,
                     label_thickness,
                     cv2.LINE_AA,
                 )
@@ -1024,8 +1524,21 @@ class OfflinePipeline:
                 label_thickness,
                 cv2.LINE_AA,
             )
-        if self.draw_debug_inset and driver_roi_by_track:
-            inset_track_id = next(iter(driver_roi_by_track))
+        if not self.scene_calibration.ready:
+            cv2.putText(
+                annotated,
+                "speed:suppressed_low_calibration",
+                (18, 42),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                label_font_scale,
+                trajectory_color,
+                label_thickness,
+                cv2.LINE_AA,
+            )
+        if self.draw_debug_inset:
+            inset_track_id = next((track_id for track_id in driver_roi_by_track if track_id in interesting_track_ids), None)
+            if inset_track_id is None:
+                return annotated
             driver_roi_bbox = driver_roi_by_track[inset_track_id]
             inset = frame[driver_roi_bbox.y_min:driver_roi_bbox.y_max, driver_roi_bbox.x_min:driver_roi_bbox.x_max].copy()
             if inset.size != 0:
@@ -1064,27 +1577,63 @@ class OfflinePipeline:
         evidence_records: list[EvidenceRecord] = []
         frame_index = 0
         runtime_ts = int(time.time() * 1000)
+        fps = float(capture.get(cv2.CAP_PROP_FPS) or 10.0)
+        sampled_frame_ms = int(round(1000.0 * self.sample_every_n_frames / fps))
+        fatigue_window_frames = max(1, int(round(self.fatigue_perclos_window_seconds * fps / self.sample_every_n_frames)))
+        support_promotion_frames = self._compute_duration_frames(self.support_promotion_seconds, sampled_frame_ms)
+        new_track_boost_frames = self._compute_duration_frames(self.new_track_boost_seconds, sampled_frame_ms)
+        cabin_cache_ttl_ms = int(round(self.cabin_cache_ttl_seconds * 1000.0))
+        self.phone_history = {}
+        self.smoking_history = {}
+        self.cabin_label_streaks = {}
+        self.face_orientation_history = {}
+        self.face_orientation_cache = {}
+        self.fatigue_state = {}
+        self.fatigue_cache = {}
+        self.cabin_cache = {}
+        self.support_promotion_until = {}
+        self.plate_runtime_state = {}
+        self.ocr_history = {}
+        self.anchor_state = {}
+        self.track_sample_counts = {}
+        self.fatigue_metrics = []
+        self.trajectory_metrics = []
+        self.speed_metrics = []
+        self.kinematics_state = {}
 
         while True:
-            has_frame, frame = capture.read()
+            has_frame = capture.grab()
             if not has_frame:
                 break
             frame_index += 1
             if frame_index % self.sample_every_n_frames != 0:
                 continue
+            has_frame, frame = capture.retrieve()
+            if not has_frame:
+                break
 
             source_frame = frame.copy()
             low_frame = self._downscale(frame, self.low_quality_width, self.low_quality_height)
             blur_variance = self._blur_variance(low_frame)
             detections = self.vehicle_detector.predict(low_frame)
             selection = self.tracker.update(detections, low_frame.shape)
+            visible_track_ids = {track.track_id for track in selection.visible_tracks}
+            stale_runtime_track_ids = [
+                track_id
+                for track_id in self.kinematics_state
+                if track_id not in visible_track_ids
+            ]
+            for stale_track_id in stale_runtime_track_ids:
+                self._clear_track_runtime_state(stale_track_id)
             analyses: list[dict[str, object]] = []
             analyzed_track_ids: set[str] = set()
             seen_cabin_label_keys: set[tuple[str, str]] = set()
             for track in self._rank_active_tracks(selection.active_tracks):
                 analyzed_track_ids.add(track.track_id)
                 track_id = track.track_id
+                frame_timestamp_ms = int(round(((frame_index - 1) / fps) * 1000.0))
                 self.track_sample_counts[track_id] = self.track_sample_counts.get(track_id, 0) + 1
+                sample_count = self.track_sample_counts[track_id]
                 driver_roi_bbox, face_anchor_bbox, face_anchor_conf, driver_anchor_tags, visible_ratio = self._resolve_driver_anchor(
                     track_id,
                     low_frame,
@@ -1094,69 +1643,169 @@ class OfflinePipeline:
                 source_driver_roi_bbox = self._scale_bbox(driver_roi_bbox, low_frame, source_frame)
                 source_face_anchor_bbox = self._scale_bbox(face_anchor_bbox, low_frame, source_frame)
                 anchor_valid = driver_roi_bbox is not None and visible_ratio >= self.min_vehicle_visible_ratio
-                face_orientation_label, face_orientation_result = self._predict_face_orientation(
+                run_face_orientation = anchor_valid and self._should_run_support_signal(
                     track_id=track_id,
-                    frame=source_frame,
-                    face_anchor_bbox=source_face_anchor_bbox if anchor_valid else None,
-                    vehicle_bbox=source_vehicle_bbox if anchor_valid else None,
+                    sample_count=sample_count,
+                    normal_interval=self.face_orientation_interval_frames,
+                    promoted_interval=self.face_orientation_promotion_interval_frames,
+                    new_track_boost_frames=new_track_boost_frames,
                 )
-                behavior_buffer = self.behavior_frame_history.setdefault(track_id, deque(maxlen=self.behavior_clip_length))
-                if anchor_valid:
-                    roi_crop = self._crop_with_bbox(source_frame, source_driver_roi_bbox, fallback_to_full_frame=False)
-                    if roi_crop.size != 0:
-                        behavior_buffer.append(roi_crop.copy())
+                if run_face_orientation:
+                    face_orientation_label, face_orientation_result = self._predict_face_orientation(
+                        track_id=track_id,
+                        frame=source_frame,
+                        face_anchor_bbox=source_face_anchor_bbox if anchor_valid else None,
+                        vehicle_bbox=source_vehicle_bbox if anchor_valid else None,
+                    )
+                    if face_orientation_label is not None and face_orientation_result is not None:
+                        self.face_orientation_cache[track_id] = (face_orientation_label, face_orientation_result)
+                    else:
+                        self.face_orientation_cache.pop(track_id, None)
                 else:
-                    self._clear_anchor_dependent_state(track_id)
-                behavior_pre = (
-                    self.behavior_model.predict(list(behavior_buffer))
-                    if anchor_valid and len(behavior_buffer) >= self.behavior_clip_length
-                    else BehaviorResult(label="normal", confidence=0.0)
+                    cached_face = self.face_orientation_cache.get(track_id) if anchor_valid else None
+                    if cached_face is None:
+                        face_orientation_label, face_orientation_result = None, None
+                    else:
+                        face_orientation_label, face_orientation_result = cached_face
+
+                run_fatigue = anchor_valid and self._should_run_support_signal(
+                    track_id=track_id,
+                    sample_count=sample_count,
+                    normal_interval=self.fatigue_interval_frames,
+                    promoted_interval=self.fatigue_promotion_interval_frames,
+                    new_track_boost_frames=new_track_boost_frames,
                 )
+                fatigue_metrics = None
+                if run_fatigue:
+                    fatigue_metrics = self._predict_fatigue_metrics(
+                        track_id=track_id,
+                        frame=source_frame,
+                        face_anchor_bbox=source_face_anchor_bbox if anchor_valid else None,
+                        vehicle_bbox=source_vehicle_bbox if anchor_valid else None,
+                        timestamp_ms=frame_timestamp_ms,
+                        sampled_frame_ms=sampled_frame_ms,
+                        perclos_window_frames=fatigue_window_frames,
+                    )
+                    if fatigue_metrics is not None and fatigue_metrics.face_present:
+                        self.fatigue_cache[track_id] = fatigue_metrics
+                    else:
+                        self.fatigue_cache.pop(track_id, None)
+                else:
+                    fatigue_metrics = self.fatigue_cache.get(track_id) if anchor_valid else None
+
+                if run_fatigue and fatigue_metrics is not None:
+                    self.fatigue_metrics.append(
+                        {
+                            "frame_index": frame_index,
+                            "timestamp_ms": frame_timestamp_ms,
+                            "track_id": track_id,
+                            "face_present": fatigue_metrics.face_present,
+                            "eye_closed_left": fatigue_metrics.eye_closed_left,
+                            "eye_closed_right": fatigue_metrics.eye_closed_right,
+                            "eye_closed_mean": fatigue_metrics.eye_closed_mean,
+                            "is_closed": fatigue_metrics.is_closed,
+                            "perclos_5s": fatigue_metrics.perclos_5s,
+                            "long_eye_closure_ms": fatigue_metrics.long_eye_closure_ms,
+                            "severity": fatigue_metrics.severity,
+                        }
+                    )
+                kinematic_metrics = self._predict_kinematics(
+                    track_id=track_id,
+                    vehicle_bbox=source_vehicle_bbox,
+                    timestamp_ms=frame_timestamp_ms,
+                )
+                self.trajectory_metrics.append(
+                    {
+                        "frame_index": frame_index,
+                        "timestamp_ms": frame_timestamp_ms,
+                        "track_id": track_id,
+                        "valid": kinematic_metrics.valid,
+                        "calibration_confidence": kinematic_metrics.calibration_confidence,
+                        "suppressed_reason": kinematic_metrics.trajectory_reason,
+                        "image_point": {
+                            "x": kinematic_metrics.image_point[0],
+                            "y": kinematic_metrics.image_point[1],
+                        },
+                        "world_point_m": (
+                            None
+                            if kinematic_metrics.world_point_m is None
+                            else {
+                                "x": round(float(kinematic_metrics.world_point_m[0]), 4),
+                                "y": round(float(kinematic_metrics.world_point_m[1]), 4),
+                            }
+                        ),
+                        "heading_deg": kinematic_metrics.heading_deg,
+                        "image_trail_length": len(kinematic_metrics.image_trail),
+                        "gate_id": kinematic_metrics.gate_id,
+                    }
+                )
+                self.speed_metrics.append(
+                    {
+                        "frame_index": frame_index,
+                        "timestamp_ms": frame_timestamp_ms,
+                        "track_id": track_id,
+                        "valid": kinematic_metrics.speed_valid,
+                        "calibration_confidence": kinematic_metrics.calibration_confidence,
+                        "suppressed_reason": None if kinematic_metrics.speed_valid else kinematic_metrics.speed_status,
+                        "speed_status": kinematic_metrics.speed_status,
+                        "speed_kmh": kinematic_metrics.speed_kmh,
+                        "heading_deg": kinematic_metrics.heading_deg,
+                        "gate_id": kinematic_metrics.gate_id,
+                    }
+                )
+                if not anchor_valid:
+                    self._clear_anchor_dependent_state(track_id)
                 phone_search_roi = (
                     self._phone_search_roi(source_driver_roi_bbox, source_vehicle_bbox, source_frame.shape)
                     if anchor_valid and source_driver_roi_bbox is not None and source_vehicle_bbox is not None
                     else None
                 )
                 phone_boxes_pre = self.phone_detector.predict_roi(source_frame, phone_search_roi) if phone_search_roi is not None else []
-                smoking_search_roi = (
-                    self._smoking_search_roi(source_face_anchor_bbox, source_vehicle_bbox, source_frame.shape)
-                    if anchor_valid and source_face_anchor_bbox is not None and source_vehicle_bbox is not None
-                    else None
-                )
-                smoking_boxes_pre = self.smoking_detector.predict_roi(source_frame, smoking_search_roi) if smoking_search_roi is not None else []
-                smoking_supporting_pre = [
-                    SupportingObjectRecord(label=box.label, confidence=box.confidence, bbox=box.bbox)
-                    for box in smoking_boxes_pre
-                ]
-                cabin_boxes_pre, cabin_supporting_pre = self._detect_cabin_supporting_objects(
+                smoking_search_roi, smoking_roi_tags = self._smoking_search_roi(
                     track_id=track_id,
-                    frame=source_frame,
+                    face_bbox=source_face_anchor_bbox,
+                    face_direction=face_orientation_label,
                     vehicle_bbox=source_vehicle_bbox,
-                    face_anchor_bbox=source_face_anchor_bbox,
-                    driver_roi_bbox=source_driver_roi_bbox,
-                    phone_search_roi=phone_search_roi,
-                    mouth_roi=smoking_search_roi,
-                    phone_boxes=phone_boxes_pre,
-                    cigarette_boxes=smoking_boxes_pre,
-                    seen_label_keys=seen_cabin_label_keys,
+                    frame_shape=source_frame.shape,
                 )
-                smoking_detected_pre = bool(smoking_boxes_pre)
-                smoking_conf_pre = max((box.confidence for box in smoking_boxes_pre), default=0.0)
+                if smoking_roi_tags:
+                    driver_anchor_tags = list(driver_anchor_tags) + smoking_roi_tags
+                smoking_boxes_pre = self.smoking_detector.predict_roi(source_frame, smoking_search_roi) if smoking_search_roi is not None else []
                 if anchor_valid:
-                    strong_phone, phone_supporting_pre = self._update_phone_evidence(track_id, phone_boxes_pre)
-                    phone_evidence_recent = self._phone_evidence_recent(track_id)
+                    strong_smoking_pre, smoking_supporting_pre, smoking_conf_pre = self._update_smoking_evidence(track_id, smoking_boxes_pre)
+                else:
+                    strong_smoking_pre, smoking_supporting_pre, smoking_conf_pre = self._update_smoking_evidence(track_id, smoking_boxes_pre)
+                smoking_boxes_effective_pre = smoking_boxes_pre if strong_smoking_pre else []
+                cabin_boxes_pre: list[ObjectDetectionResult] = []
+                cabin_supporting_pre: list[SupportingObjectRecord] = []
+                if anchor_valid:
+                    strong_phone, phone_supporting_pre, phone_conf_pre = self._update_phone_evidence(track_id, phone_boxes_pre)
                 else:
                     strong_phone = False
                     phone_supporting_pre = []
-                    phone_evidence_recent = False
-                plate_detection_pre = self.plate_detector.predict_vehicle(source_frame, source_vehicle_bbox) if source_vehicle_bbox is not None else None
-                plate_bbox_pre = plate_detection_pre.bbox if plate_detection_pre is not None else None
-                plate_conf_pre = plate_detection_pre.confidence if plate_detection_pre is not None else None
-                should_run_ocr = (self.track_sample_counts[track_id] % max(1, self.ocr_stride)) == 0 or track_id not in self.ocr_history
+                    phone_conf_pre = 0.0
+                plate_state = self._plate_state(track_id)
+                should_run_plate = source_vehicle_bbox is not None and self._should_run_plate_detector(
+                    track_id=track_id,
+                    sample_count=sample_count,
+                )
+                if should_run_plate and source_vehicle_bbox is not None:
+                    plate_detection_pre = self.plate_detector.predict_vehicle(source_frame, source_vehicle_bbox)
+                    plate_bbox_pre = plate_detection_pre.bbox if plate_detection_pre is not None else None
+                    plate_conf_pre = plate_detection_pre.confidence if plate_detection_pre is not None else None
+                    plate_state.last_plate_bbox = plate_bbox_pre
+                    plate_state.last_plate_conf = plate_conf_pre
+                else:
+                    plate_bbox_pre = plate_state.last_plate_bbox
+                    plate_conf_pre = plate_state.last_plate_conf
+                should_run_ocr = plate_bbox_pre is not None and self._should_run_ocr(
+                    track_id=track_id,
+                    sample_count=sample_count,
+                )
                 if should_run_ocr:
                     ocr_frame_pre = self.ocr_model.predict_plate(source_frame, plate_bbox_pre)
-                elif self.ocr_history.get(track_id):
-                    previous_ocr = self.ocr_history[track_id][-1]
+                elif plate_state.last_ocr_result is not None:
+                    previous_ocr = plate_state.last_ocr_result
                     ocr_frame_pre = OCRResult(
                         text=previous_ocr.text,
                         confidence=previous_ocr.confidence,
@@ -1164,15 +1813,22 @@ class OfflinePipeline:
                     )
                 else:
                     ocr_frame_pre = OCRResult(text=None, confidence=None, bbox=plate_bbox_pre)
-                ocr_pre, ocr_unstable = self._consensus_ocr(track_id, ocr_frame_pre)
-                weaving_triggered, weaving_conf = self._unsafe_weaving(track_id, track, low_frame.shape[1])
+                if should_run_ocr:
+                    ocr_pre, ocr_unstable = self._consensus_ocr(track_id, ocr_frame_pre)
+                    self._update_plate_lock_state(
+                        track_id=track_id,
+                        plate_bbox=plate_bbox_pre,
+                        ocr_result=ocr_pre,
+                    )
+                else:
+                    ocr_pre = ocr_frame_pre
+                    ocr_unstable = False
+                if plate_bbox_pre is None:
+                    plate_state.locked = False
                 behavior_result_pre = self._final_behavior(
-                    behavior_pre,
-                    weaving_triggered=weaving_triggered,
-                    weaving_conf=weaving_conf,
                     strong_phone=strong_phone,
-                    phone_evidence_recent=phone_evidence_recent,
-                    smoking_detected=smoking_detected_pre,
+                    phone_conf=phone_conf_pre,
+                    smoking_detected=strong_smoking_pre,
                     smoking_conf=smoking_conf_pre,
                 )
                 plate_area_ratio = None
@@ -1187,6 +1843,52 @@ class OfflinePipeline:
                     ocr_conf=ocr_pre.confidence,
                     ocr_unstable=ocr_unstable or ocr_pre.text is None,
                 )
+                run_cabin = self._should_run_support_signal(
+                    track_id=track_id,
+                    sample_count=sample_count,
+                    normal_interval=self.cabin_interval_frames,
+                    promoted_interval=self.cabin_promotion_interval_frames,
+                    new_track_boost_frames=new_track_boost_frames,
+                )
+                if run_cabin:
+                    cabin_boxes_pre, cabin_supporting_pre = self._detect_cabin_supporting_objects(
+                        track_id=track_id,
+                        frame=source_frame,
+                        vehicle_bbox=source_vehicle_bbox,
+                        face_anchor_bbox=source_face_anchor_bbox,
+                        driver_roi_bbox=source_driver_roi_bbox,
+                        phone_search_roi=phone_search_roi,
+                        mouth_roi=smoking_search_roi,
+                        phone_boxes=phone_boxes_pre,
+                        cigarette_boxes=smoking_boxes_effective_pre,
+                        seen_label_keys=seen_cabin_label_keys,
+                    )
+                    current_cabin_labels = {box.label for box in cabin_boxes_pre}
+                    stale_track_cabin_keys = [
+                        key
+                        for key in list(self.cabin_label_streaks)
+                        if key[0] == track_id and key[1] not in current_cabin_labels
+                    ]
+                    for stale_key in stale_track_cabin_keys:
+                        self.cabin_label_streaks.pop(stale_key, None)
+                    if cabin_boxes_pre:
+                        self.cabin_cache[track_id] = CabinCacheState(
+                            boxes=list(cabin_boxes_pre),
+                            records=list(cabin_supporting_pre),
+                            expires_at_ms=frame_timestamp_ms + cabin_cache_ttl_ms,
+                        )
+                    elif self.cabin_cache.get(track_id) is not None and self.cabin_cache[track_id].expires_at_ms < frame_timestamp_ms:
+                        self.cabin_cache.pop(track_id, None)
+                else:
+                    cached_cabin = self.cabin_cache.get(track_id)
+                    if cached_cabin is not None and cached_cabin.expires_at_ms >= frame_timestamp_ms:
+                        cabin_boxes_pre = list(cached_cabin.boxes)
+                        cabin_supporting_pre = list(cached_cabin.records)
+                    else:
+                        if cached_cabin is not None:
+                            self.cabin_cache.pop(track_id, None)
+                        cabin_boxes_pre = []
+                        cabin_supporting_pre = []
                 analyses.append(
                     {
                         "track": track,
@@ -1195,13 +1897,16 @@ class OfflinePipeline:
                         "face_anchor_conf": face_anchor_conf,
                         "face_orientation_label": face_orientation_label,
                         "face_orientation_result": face_orientation_result,
+                        "fatigue_metrics": fatigue_metrics,
+                        "kinematic_metrics": kinematic_metrics,
                         "driver_anchor_tags": driver_anchor_tags,
-                        "behavior_buffer": list(behavior_buffer),
                         "behavior_result_pre": behavior_result_pre,
                         "phone_boxes_pre": phone_boxes_pre,
                         "phone_supporting_pre": phone_supporting_pre,
-                        "smoking_boxes_pre": smoking_boxes_pre,
+                        "phone_conf_pre": phone_conf_pre,
+                        "smoking_boxes_pre": smoking_boxes_effective_pre,
                         "smoking_supporting_pre": smoking_supporting_pre,
+                        "smoking_strong_pre": strong_smoking_pre,
                         "cabin_boxes_pre": cabin_boxes_pre,
                         "cabin_supporting_pre": cabin_supporting_pre,
                         "smoking_search_roi": smoking_search_roi,
@@ -1209,15 +1914,13 @@ class OfflinePipeline:
                         "plate_bbox_pre": plate_bbox_pre,
                         "plate_conf_pre": plate_conf_pre,
                         "ocr_pre": ocr_pre,
-                        "weaving_triggered": weaving_triggered,
-                        "weaving_conf": weaving_conf,
                         "decision": decision,
                     }
                 )
 
             stale_cabin_keys = [
                 key for key in self.cabin_label_streaks
-                if key[0] not in analyzed_track_ids or key not in seen_cabin_label_keys
+                if key[0] not in analyzed_track_ids
             ]
             for stale_key in stale_cabin_keys:
                 self.cabin_label_streaks.pop(stale_key, None)
@@ -1233,12 +1936,21 @@ class OfflinePipeline:
                         float(analysis["behavior_result_pre"].confidence),
                     ),
                 )
+                qod_track_id = str(qod_target["track"].track_id)
+                self.support_promotion_until[qod_track_id] = max(
+                    self.support_promotion_until.get(qod_track_id, 0),
+                    self.track_sample_counts.get(qod_track_id, 0) + support_promotion_frames,
+                )
+                if str(qod_target["decision"].reason) in PLATE_QOD_REASONS:
+                    self._plate_state(qod_track_id).locked = False
 
             frame_events: dict[str, EventRecord] = {}
             driver_roi_by_track: dict[str, BoundingBox] = {}
             face_anchor_by_track: dict[str, BoundingBox] = {}
             face_anchor_conf_by_track: dict[str, float] = {}
             face_orientation_by_track: dict[str, tuple[str, FaceOrientationResult]] = {}
+            fatigue_by_track: dict[str, FatigueFrameMetrics] = {}
+            kinematics_by_track: dict[str, KinematicMetrics] = {}
             plate_conf_by_track: dict[str, float] = {}
             supporting_objects_by_track: dict[str, list[ObjectDetectionResult]] = {}
             explanation_tags_by_track: dict[str, list[str]] = {}
@@ -1250,9 +1962,12 @@ class OfflinePipeline:
                 face_anchor_conf = analysis["face_anchor_conf"]
                 face_orientation_label = analysis["face_orientation_label"]
                 face_orientation_result = analysis["face_orientation_result"]
+                fatigue_metrics = analysis["fatigue_metrics"]
+                kinematic_metrics = analysis["kinematic_metrics"]
                 behavior_post = analysis["behavior_result_pre"]
                 phone_boxes_post = analysis["phone_boxes_pre"]
                 phone_supporting_post = analysis["phone_supporting_pre"]
+                phone_conf_post = analysis["phone_conf_pre"]
                 smoking_boxes_post = analysis["smoking_boxes_pre"]
                 smoking_supporting_post = analysis["smoking_supporting_pre"]
                 cabin_boxes_post = analysis["cabin_boxes_pre"]
@@ -1269,7 +1984,7 @@ class OfflinePipeline:
                     high_frame = source_frame
                     high_vehicle_bbox = source_vehicle_bbox
                     high_driver_roi_bbox = driver_roi_bbox
-                    if high_vehicle_bbox is not None:
+                    if high_vehicle_bbox is not None and str(decision.reason) in PLATE_QOD_REASONS:
                         plate_detection_post = self.plate_detector.predict_vehicle(high_frame, high_vehicle_bbox)
                         high_plate_bbox = plate_detection_post.bbox if plate_detection_post is not None else None
                         final_plate_conf = plate_detection_post.confidence if plate_detection_post is not None else final_plate_conf
@@ -1281,55 +1996,44 @@ class OfflinePipeline:
                             bbox=final_plate_bbox,
                         )
                     if high_driver_roi_bbox is not None:
-                        high_crop = self._crop_with_bbox(high_frame, high_driver_roi_bbox, fallback_to_full_frame=False)
-                        if high_crop.size != 0:
-                            high_buffer = list(analysis["behavior_buffer"])
-                            if high_buffer:
-                                high_buffer[-1] = high_crop
-                            else:
-                                high_buffer.append(high_crop)
-                            high_behavior = (
-                                self.behavior_model.predict(high_buffer)
-                                if len(high_buffer) >= self.behavior_clip_length
-                                else BehaviorResult(label="normal", confidence=0.0)
-                            )
-                        else:
-                            high_behavior = BehaviorResult(label="normal", confidence=0.0)
                         high_phone_search_roi = self._phone_search_roi(high_driver_roi_bbox, high_vehicle_bbox, high_frame.shape)
                         phone_boxes_high = self.phone_detector.predict_roi(high_frame, high_phone_search_roi) if high_phone_search_roi is not None else []
                         phone_boxes_post = list(phone_boxes_high)
-                        strong_phone, phone_supporting_post = self._update_phone_evidence(track.track_id, phone_boxes_post)
+                        strong_phone, phone_supporting_post, phone_conf_post = self._update_phone_evidence(track.track_id, phone_boxes_post)
                         high_face_anchor_bbox = face_anchor_bbox
                         smoking_boxes_high = self.smoking_detector.predict_roi(
                             high_frame,
-                            self._smoking_search_roi(high_face_anchor_bbox, high_vehicle_bbox, high_frame.shape)
-                            if high_vehicle_bbox is not None
-                            else None,
+                            analysis["smoking_search_roi"],
                         )
-                        smoking_boxes_post = list(smoking_boxes_high)
+                        smoking_boxes_post = list(smoking_boxes_high) if bool(analysis["smoking_strong_pre"]) else []
                         smoking_supporting_post = [
                             SupportingObjectRecord(label=box.label, confidence=box.confidence, bbox=box.bbox)
                             for box in smoking_boxes_post
                         ]
                         behavior_post = self._final_behavior(
-                            high_behavior,
-                            weaving_triggered=bool(analysis["weaving_triggered"]),
-                            weaving_conf=float(analysis["weaving_conf"]),
                             strong_phone=strong_phone,
-                            phone_evidence_recent=self._phone_evidence_recent(track.track_id),
+                            phone_conf=phone_conf_post,
                             smoking_detected=bool(smoking_boxes_post),
                             smoking_conf=max((box.confidence for box in smoking_boxes_post), default=0.0),
                         )
 
                 explanation_tags = self._build_explanation_tags(
                     behavior_post.label,
-                    bool(analysis["weaving_triggered"]),
                     decision.reason if decision.triggered else "none",
                     list(analysis["driver_anchor_tags"]),
                     face_orientation_label,
+                    fatigue_metrics,
+                    kinematic_metrics,
                     any(box.confidence >= self.phone_confidence_threshold for box in phone_boxes_post),
                     any(box.label == "cigarette" for box in smoking_boxes_post),
                     bool(selection.inactive_tracks),
+                )
+                derived_labels = self._build_derived_labels(
+                    behavior_label=behavior_post.label,
+                    face_orientation_label=face_orientation_label,
+                    fatigue_metrics=fatigue_metrics,
+                    kinematic_metrics=kinematic_metrics,
+                    supporting_objects=list(phone_boxes_post) + list(smoking_boxes_post) + list(cabin_boxes_post),
                 )
                 event = EventRecord(
                     event_id=str(uuid.uuid4()),
@@ -1344,6 +2048,7 @@ class OfflinePipeline:
                     behavior_conf=behavior_post.confidence,
                     qod_state=qod_state,
                     qod_trigger_reason=decision.reason if decision.triggered else "none",
+                    derived_labels=derived_labels,
                     frame_hash=sha256_frame(low_frame),
                     model_version=self.model_version,
                 )
@@ -1369,6 +2074,7 @@ class OfflinePipeline:
                         behavior_label_post_qod=behavior_post.label,
                         behavior_conf_post_qod=behavior_post.confidence,
                         supporting_objects_post_qod=phone_supporting_post + smoking_supporting_post + cabin_supporting_post,
+                        derived_labels=derived_labels,
                         explanation_tags=explanation_tags,
                     )
                 )
@@ -1381,6 +2087,10 @@ class OfflinePipeline:
                     face_anchor_conf_by_track[track.track_id] = float(face_anchor_conf)
                 if face_orientation_label is not None and face_orientation_result is not None:
                     face_orientation_by_track[track.track_id] = (face_orientation_label, face_orientation_result)
+                if fatigue_metrics is not None and fatigue_metrics.face_present:
+                    fatigue_by_track[track.track_id] = fatigue_metrics
+                if kinematic_metrics is not None:
+                    kinematics_by_track[track.track_id] = kinematic_metrics
                 if final_plate_conf is not None:
                     plate_conf_by_track[track.track_id] = float(final_plate_conf)
                 combined_supporting = list(phone_boxes_post) + list(smoking_boxes_post) + list(cabin_boxes_post)
@@ -1397,6 +2107,8 @@ class OfflinePipeline:
                     face_anchor_by_track=face_anchor_by_track,
                     face_anchor_conf_by_track=face_anchor_conf_by_track,
                     face_orientation_by_track=face_orientation_by_track,
+                    fatigue_by_track=fatigue_by_track,
+                    kinematics_by_track=kinematics_by_track,
                     plate_conf_by_track=plate_conf_by_track,
                     supporting_objects_by_track=supporting_objects_by_track,
                     explanation_tags_by_track=explanation_tags_by_track,
@@ -1417,7 +2129,7 @@ def write_annotated_video(output_path: Path, frames: list[np.ndarray], fps: int 
     writer.release()
 
 
-def run_offline_pipeline(input_path: Path, config_path: Path, models_dir: Path, output_dir: Path) -> None:
+def run_offline_pipeline(input_path: Path, config_path: Path, output_dir: Path) -> None:
     load_project_env(Path.cwd())
     config = load_yaml(config_path)
     if str(config.get("tracker_backend")) != "bytetrack":
@@ -1426,25 +2138,22 @@ def run_offline_pipeline(input_path: Path, config_path: Path, models_dir: Path, 
     if str(config.get("ocr_backend")) != "paddleocr_onnx":
         msg = f"Canonical OCR backend 'paddleocr_onnx' olmali: {config.get('ocr_backend')}"
         raise ModelArtifactError(msg)
-    if str(config.get("behavior_backend")) != "tsm":
-        msg = f"Canonical davranis backend 'tsm' olmali: {config.get('behavior_backend')}"
-        raise ModelArtifactError(msg)
     qod_scorer = QodScorer(str(config["qod_config"]))
-    behavior_path = models_dir / "behavior_classifier" / str(config["models"]["behavior_version"]) / "best.pth"
-    if not behavior_path.exists():
-        msg = f"Davranis agirligi bulunamadi: {behavior_path}"
-        raise ModelArtifactError(msg)
 
     vehicle_config = config["vehicle_detector"]
     plate_config = config["plate_detector"]
     driver_anchor_config = config["driver_anchor"]
     face_orientation_config = config["face_orientation"]
+    fatigue_config = config["fatigue"]
+    scene_geometry_config = config["scene_geometry"]
+    kinematics_config = config["kinematics"]
+    supporting_schedule_config = config["supporting_schedule"]
+    plate_schedule_config = config["plate_schedule"]
     phone_config = config["phone_detector"]
     smoking_config = config["smoking_detector"]
     cabin_object_config = config["cabin_object_detector"]
     ocr_config = config["ocr_consensus"]
     tracker_config = config["tracker"]
-    weaving_config = config["weaving"]
     debug_config = config["debug"]
 
     plate_model_path = Path(str(plate_config["model_path"]))
@@ -1453,6 +2162,9 @@ def run_offline_pipeline(input_path: Path, config_path: Path, models_dir: Path, 
     anchor_model_path = Path(str(driver_anchor_config["model_path"]))
     if not anchor_model_path.is_absolute():
         anchor_model_path = Path.cwd() / anchor_model_path
+    fatigue_model_path = Path(str(fatigue_config["model_path"]))
+    if not fatigue_model_path.is_absolute():
+        fatigue_model_path = Path.cwd() / fatigue_model_path
     ocr_det_model_path = Path(str(ocr_config["det_model_path"]))
     if not ocr_det_model_path.is_absolute():
         ocr_det_model_path = Path.cwd() / ocr_det_model_path
@@ -1462,21 +2174,33 @@ def run_offline_pipeline(input_path: Path, config_path: Path, models_dir: Path, 
     ocr_dict_path = Path(str(ocr_config["rec_char_dict_path"]))
     if not ocr_dict_path.is_absolute():
         ocr_dict_path = Path.cwd() / ocr_dict_path
-    smoking_api_key = os.environ.get("ROBOFLOW_API_KEY")
-    if not smoking_api_key:
-        msg = "Smoking detector icin ROBOFLOW_API_KEY gerekli."
+    smoking_model_path = Path(str(smoking_config["model_path"]))
+    if not smoking_model_path.is_absolute():
+        smoking_model_path = Path.cwd() / smoking_model_path
+    if not smoking_model_path.exists():
+        msg = f"Smoking detector modeli bulunamadi: {smoking_model_path}"
         raise ModelArtifactError(msg)
-    behavior_model = BehaviorModel(behavior_path)
     cabin_model_path = Path(str(cabin_object_config["model_path"]))
     if not cabin_model_path.is_absolute():
         cabin_model_path = Path.cwd() / cabin_model_path
+    vehicle_detector_model = DetectorModel(
+        model_path=str(vehicle_config["model_path"]),
+        score_threshold=float(vehicle_config["score_threshold"]),
+        class_names=list(vehicle_config["class_names"]),
+        image_size=int(vehicle_config["image_size"]),
+    )
+    scene_calibration = bootstrap_scene_calibration(
+        input_path=input_path,
+        vehicle_detector=vehicle_detector_model,
+        tracker_config=tracker_config,
+        sample_every_n_frames=int(config["pipeline"]["sample_every_n_frames"]),
+        calibration_bootstrap_frames=int(scene_geometry_config["calibration_bootstrap_frames"]),
+        low_quality_width=int(config["pipeline"]["low_quality"]["width"]),
+        low_quality_height=int(config["pipeline"]["low_quality"]["height"]),
+        min_calibration_confidence=float(scene_geometry_config["min_calibration_confidence"]),
+    )
     pipeline = OfflinePipeline(
-        vehicle_detector=DetectorModel(
-            model_path=str(vehicle_config["model_path"]),
-            score_threshold=float(vehicle_config["score_threshold"]),
-            class_names=list(vehicle_config["class_names"]),
-            image_size=int(vehicle_config["image_size"]),
-        ),
+        vehicle_detector=vehicle_detector_model,
         plate_detector=PlateDetectorModel(
             model_path=plate_model_path,
             score_threshold=float(plate_config["score_threshold"]),
@@ -1493,16 +2217,10 @@ def run_offline_pipeline(input_path: Path, config_path: Path, models_dir: Path, 
             image_size=int(phone_config["image_size"]),
             class_name=str(phone_config["class_name"]),
         ),
-        smoking_detector=RoboflowSmokingDetectorModel(
-            api_key=smoking_api_key,
-            workspace=str(smoking_config["workspace"]),
-            project=str(smoking_config["project"]),
-            version=int(smoking_config["version"]),
-            confidence=int(smoking_config["confidence"]),
-            overlap=int(smoking_config["overlap"]),
-            api_url=str(smoking_config["api_url"]),
-            api_resolve=str(smoking_config.get("api_resolve", "")),
-            verify_ssl=bool(smoking_config.get("verify_ssl", True)),
+        smoking_detector=LocalSmokingDetectorModel(
+            model_path=smoking_model_path,
+            score_threshold=float(smoking_config["score_threshold"]),
+            image_size=int(smoking_config["image_size"]),
         ),
         cabin_object_detector=YoloWorldCabinObjectModel(
             model_path=cabin_model_path,
@@ -1513,7 +2231,13 @@ def run_offline_pipeline(input_path: Path, config_path: Path, models_dir: Path, 
         face_orientation_model=SixDRepNetFaceOrientationModel(
             face_expand_ratio=float(face_orientation_config["face_expand_ratio"]),
         ),
-        behavior_model=behavior_model,
+        fatigue_model=MediaPipeFaceFatigueModel(
+            model_path=fatigue_model_path,
+            face_expand_ratio=float(fatigue_config["face_expand_ratio"]),
+            min_face_detection_confidence=float(fatigue_config["min_face_detection_confidence"]),
+            min_face_presence_confidence=float(fatigue_config["min_face_presence_confidence"]),
+            min_tracking_confidence=float(fatigue_config["min_tracking_confidence"]),
+        ),
         ocr_model=PaddleOCROnnxModel(
             allowlist=str(ocr_config["allowlist"]),
             min_text_length=int(ocr_config["min_text_length"]),
@@ -1529,6 +2253,7 @@ def run_offline_pipeline(input_path: Path, config_path: Path, models_dir: Path, 
         ),
         qod_scorer=qod_scorer,
         model_version=str(config["version"]),
+        scene_calibration=scene_calibration,
         sample_every_n_frames=int(config["pipeline"]["sample_every_n_frames"]),
         max_analyzed_tracks_per_frame=int(config["pipeline"]["max_analyzed_tracks_per_frame"]),
         ocr_stride=int(config["pipeline"]["ocr_stride"]),
@@ -1577,7 +2302,25 @@ def run_offline_pipeline(input_path: Path, config_path: Path, models_dir: Path, 
         phone_required_hits=int(phone_config["required_hits"]),
         phone_window_frames=int(phone_config["window_frames"]),
         phone_confidence_threshold=float(phone_config["score_threshold"]),
-        phone_behavior_threshold=float(phone_config["behavior_threshold"]),
+        smoking_required_hits=int(smoking_config.get("required_hits", 1)),
+        smoking_window_frames=int(smoking_config.get("window_frames", 1)),
+        smoking_roi_hold_frames=int(smoking_config.get("roi_hold_frames", 0)),
+        face_orientation_interval_frames=int(supporting_schedule_config["face_orientation_interval_frames"]),
+        face_orientation_promotion_interval_frames=int(supporting_schedule_config["face_orientation_promotion_interval_frames"]),
+        fatigue_interval_frames=int(supporting_schedule_config["fatigue_interval_frames"]),
+        fatigue_promotion_interval_frames=int(supporting_schedule_config["fatigue_promotion_interval_frames"]),
+        cabin_interval_frames=int(supporting_schedule_config["cabin_interval_frames"]),
+        cabin_promotion_interval_frames=int(supporting_schedule_config["cabin_promotion_interval_frames"]),
+        support_promotion_seconds=float(supporting_schedule_config["support_promotion_seconds"]),
+        new_track_boost_seconds=float(supporting_schedule_config["new_track_boost_seconds"]),
+        cabin_cache_ttl_seconds=float(supporting_schedule_config["cabin_cache_ttl_seconds"]),
+        plate_lock_window_frames=int(plate_schedule_config["lock_window_frames"]),
+        plate_lock_min_same_text_count=int(plate_schedule_config["lock_min_same_text_count"]),
+        plate_lock_min_avg_confidence=float(plate_schedule_config["lock_min_avg_confidence"]),
+        plate_lock_min_bbox_iou=float(plate_schedule_config["lock_min_bbox_iou"]),
+        plate_unlock_min_confidence=float(plate_schedule_config["unlock_min_confidence"]),
+        locked_plate_interval_frames=int(plate_schedule_config["locked_plate_interval_frames"]),
+        locked_ocr_interval_frames=int(plate_schedule_config["locked_ocr_interval_frames"]),
         cabin_disabled_labels={str(label) for label in cabin_object_config.get("disabled_labels", [])},
         cabin_exclusion_iou_threshold=float(cabin_object_config["exclusion_iou_threshold"]),
         cabin_min_stable_frames=int(cabin_object_config.get("min_stable_frames", 1)),
@@ -1600,19 +2343,41 @@ def run_offline_pipeline(input_path: Path, config_path: Path, models_dir: Path, 
         face_orientation_yaw_center_bias=float(face_orientation_config.get("yaw_center_bias_deg", 0.0)),
         face_orientation_yaw_right_extra_threshold=float(face_orientation_config.get("yaw_right_extra_threshold_deg", 0.0)),
         face_orientation_smoothing_frames=int(face_orientation_config.get("smoothing_frames", 1)),
-        weaving_window_frames=int(weaving_config["window_frames"]),
-        weaving_direction_changes=int(weaving_config["direction_changes_min"]),
-        weaving_amplitude_ratio=float(weaving_config["amplitude_ratio_min"]),
-        weaving_net_movement_ratio=float(weaving_config["net_movement_ratio_min"]),
-        weaving_max_width_jitter=float(weaving_config["max_width_jitter"]),
-        weaving_lateral_approach_ratio=float(weaving_config["lateral_approach_ratio_min"]),
-        weaving_width_growth_ratio=float(weaving_config["width_growth_ratio_min"]),
-        weaving_velocity_sign_changes=int(weaving_config["velocity_sign_changes_min"]),
+        fatigue_eye_closed_threshold=float(fatigue_config["eye_closed_threshold"]),
+        fatigue_perclos_window_seconds=float(fatigue_config["perclos_window_seconds"]),
+        fatigue_yellow_perclos_threshold=float(fatigue_config["yellow_perclos_threshold"]),
+        fatigue_red_perclos_threshold=float(fatigue_config["red_perclos_threshold"]),
+        fatigue_yellow_closure_ms=int(fatigue_config["yellow_closure_ms"]),
+        fatigue_red_closure_ms=int(fatigue_config["red_closure_ms"]),
+        trajectory_history_frames=int(kinematics_config["trajectory_history_frames"]),
+        speed_window_frames=int(kinematics_config["speed_window_frames"]),
+        contact_point_window_frames=int(kinematics_config.get("contact_point_window_frames", 3)),
+        speed_gate_stride_intervals=int(kinematics_config.get("speed_gate_stride_intervals", 3)),
+        required_adjacent_intervals=int(kinematics_config.get("required_adjacent_intervals", 2)),
+        reverse_longitudinal_tolerance_m=float(kinematics_config.get("reverse_longitudinal_tolerance_m", 0.15)),
+        min_gate_dt_s=float(kinematics_config.get("min_gate_dt_s", 0.20)),
+        max_gate_dt_s=float(kinematics_config.get("max_gate_dt_s", 5.0)),
+        dangerous_driving_speed_threshold_kmh=float(
+            config.get("derived_label_rules", {}).get("dangerous_driving_speed_threshold_kmh", 12.0)
+        ),
+        speed_ema_alpha=float(kinematics_config["speed_ema_alpha"]),
+        max_longitudinal_accel_mps2=float(kinematics_config["max_longitudinal_accel_mps2"]),
+        max_lateral_accel_mps2=float(kinematics_config["max_lateral_accel_mps2"]),
         ocr_consensus_window_frames=int(ocr_config["window_frames"]),
-        behavior_clip_length=int(behavior_model.clip_length),
     )
     events, evidence_records = pipeline.process_video(input_path)
     output_dir.mkdir(parents=True, exist_ok=True)
     write_jsonl(output_dir / "events.jsonl", events)
     write_jsonl(output_dir / "evidence.jsonl", evidence_records)
+    with (output_dir / "scene_geometry.json").open("w", encoding="utf-8") as handle:
+        json.dump(scene_calibration.to_dict(), handle, ensure_ascii=False, indent=2)
+    with (output_dir / "fatigue_metrics.jsonl").open("w", encoding="utf-8") as handle:
+        for row in pipeline.fatigue_metrics:
+            handle.write(f"{json.dumps(row, ensure_ascii=False)}\n")
+    with (output_dir / "trajectory_metrics.jsonl").open("w", encoding="utf-8") as handle:
+        for row in pipeline.trajectory_metrics:
+            handle.write(f"{json.dumps(row, ensure_ascii=False)}\n")
+    with (output_dir / "speed_metrics.jsonl").open("w", encoding="utf-8") as handle:
+        for row in pipeline.speed_metrics:
+            handle.write(f"{json.dumps(row, ensure_ascii=False)}\n")
     write_annotated_video(output_dir / "annotated.mp4", pipeline.annotated_frames)

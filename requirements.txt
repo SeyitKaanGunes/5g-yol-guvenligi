@@ -5,6 +5,7 @@ pydantic>=2.11.0
 numpy>=2.4.0
 pandas>=3.0.0
 PyYAML>=6.0.2
+mediapipe>=0.10.33
 insightface>=0.7.3
 ultralytics>=8.4.30
 lap>=0.5.13
@@ -17,4 +18,8 @@ nvidia-cublas-cu12>=12.6.4.1
 nvidia-cudnn-cu12>=9.3.0.75
 nvidia-cufft-cu12>=11.4.1.4
 nvidia-nvjitlink-cu12>=12.9.86
+cvxpy>=1.8.2
+numba>=0.65.0
+scs>=3.2.11
+globustvp @ git+https://github.com/WU-CVGL/GlobustVP.git
 pytest>=8.4.0

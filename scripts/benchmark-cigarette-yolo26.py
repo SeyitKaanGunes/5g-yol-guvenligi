@@ -54,7 +54,9 @@ class LocalSmokingDetector:
                     ),
                 )
             )
-        return results
+        if len(results) <= 1:
+            return results
+        return [max(results, key=lambda item: item.confidence)]
 
 
 class NoopPhoneDetector:
@@ -123,7 +125,6 @@ def build_pipeline(config_path: Path, model_path: Path, score_threshold: float, 
         phone_detector=NoopPhoneDetector(),
         smoking_detector=LocalSmokingDetector(model_path, score_threshold=score_threshold, image_size=image_size),
         cabin_object_detector=NoopCabinObjectDetector(),
-        behavior_model=NoopBehaviorModel(),
         ocr_model=NoopOCRModel(),
         qod_scorer=NoopQodScorer(),
         model_version="yolo26m-cigarette-benchmark",
@@ -175,8 +176,6 @@ def build_pipeline(config_path: Path, model_path: Path, score_threshold: float, 
         phone_required_hits=1,
         phone_window_frames=1,
         phone_confidence_threshold=1.0,
-        phone_behavior_threshold=1.0,
-        behavior_clip_length=8,
     )
 
 
@@ -225,10 +224,12 @@ def benchmark_vehicle_video(pipeline: OfflinePipeline, input_path: Path, output_
             source_driver_roi_bbox = pipeline._scale_bbox(driver_roi_bbox, low_frame, source_frame)
             source_face_anchor_bbox = pipeline._scale_bbox(face_anchor_bbox, low_frame, source_frame)
             anchor_valid = driver_roi_bbox is not None and visible_ratio >= pipeline.min_vehicle_visible_ratio
-            smoking_roi = (
-                pipeline._smoking_search_roi(source_face_anchor_bbox, source_vehicle_bbox, source_frame.shape)
-                if anchor_valid and source_face_anchor_bbox is not None and source_vehicle_bbox is not None
-                else None
+            smoking_roi, _smoking_roi_tags = pipeline._smoking_search_roi(
+                track_id=track.track_id,
+                face_bbox=source_face_anchor_bbox,
+                face_direction=None,
+                vehicle_bbox=source_vehicle_bbox,
+                frame_shape=source_frame.shape,
             )
             smoking_boxes = pipeline.smoking_detector.predict_roi(source_frame, smoking_roi) if smoking_roi is not None else []
             if smoking_boxes:
@@ -356,7 +357,13 @@ def benchmark_direct_video(pipeline: OfflinePipeline, input_path: Path, output_d
                     face_conf = candidate.confidence
                     break
         driver_roi_bbox = pipeline._driver_roi_from_face(face_bbox, source_frame.shape, full_bbox) if face_bbox is not None else None
-        smoking_roi = pipeline._smoking_search_roi(face_bbox, full_bbox, source_frame.shape) if face_bbox is not None else None
+        smoking_roi, _smoking_roi_tags = pipeline._smoking_search_roi(
+            track_id="direct",
+            face_bbox=face_bbox,
+            face_direction=None,
+            vehicle_bbox=full_bbox,
+            frame_shape=source_frame.shape,
+        )
         smoking_boxes = pipeline.smoking_detector.predict_roi(source_frame, smoking_roi) if smoking_roi is not None else []
         if smoking_boxes:
             positive_frames += 1

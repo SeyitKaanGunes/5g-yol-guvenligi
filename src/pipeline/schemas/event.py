@@ -24,7 +24,7 @@ class EventRecord(BaseModel):
     plate_bbox: BoundingBox | None = None
     plate_text: str | None = None
     ocr_conf: float | None = Field(default=None, ge=0.0, le=1.0)
-    behavior_label: Literal["normal", "smoking", "phone_call", "unsafe_weaving"]
+    behavior_label: Literal["normal", "smoking", "phone_call"]
     behavior_conf: float = Field(ge=0.0, le=1.0)
     qod_state: Literal["off", "requested", "active", "cooldown"]
     qod_trigger_reason: Literal[
@@ -35,6 +35,7 @@ class EventRecord(BaseModel):
         "borderline_behavior",
         "ocr_instability",
     ]
+    derived_labels: list[str] = Field(default_factory=list)
     frame_hash: str = Field(min_length=1)
     model_version: str = Field(min_length=1)
 
@@ -59,4 +60,5 @@ class EvidenceRecord(BaseModel):
     behavior_label_post_qod: str | None = None
     behavior_conf_post_qod: float | None = Field(default=None, ge=0.0, le=1.0)
     supporting_objects_post_qod: list[SupportingObjectRecord] = Field(default_factory=list)
+    derived_labels: list[str] = Field(default_factory=list)
     explanation_tags: list[str] = Field(default_factory=list)

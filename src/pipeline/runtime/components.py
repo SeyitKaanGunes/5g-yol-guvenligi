@@ -20,7 +20,6 @@ from PIL import Image
 from pipeline.env import create_onnxruntime_cuda_session
 from pipeline.env import probe_onnxruntime_cuda_session
 from pipeline.exceptions import DependencyMissingError, ModelArtifactError
-from pipeline.models import build_tsm_model
 from pipeline.schemas import BoundingBox
 
 
@@ -65,6 +64,21 @@ class FaceOrientationResult:
     roll: float
 
 
+@dataclass(slots=True)
+class FaceFatigueResult:
+    face_present: bool
+    eye_closed_left: float
+    eye_closed_right: float
+    eye_closed_mean: float
+
+
+@dataclass(slots=True)
+class RoadGeometryResult:
+    lane_mask: np.ndarray
+    drivable_mask: np.ndarray
+    working_frame: np.ndarray
+
+
 def _resolve_torch_device():
     try:
         import torch
@@ -88,6 +102,66 @@ def _expand_bbox(bbox: BoundingBox, frame_shape: tuple[int, int, int] | tuple[in
         x_max=min(max_width, bbox.x_max + expand_x),
         y_max=min(max_height, bbox.y_max + expand_y),
     )
+
+
+def _yolopv2_letterbox(
+    frame: np.ndarray,
+    new_shape: tuple[int, int] = (640, 640),
+    *,
+    color: tuple[int, int, int] = (114, 114, 114),
+    stride: int = 32,
+) -> tuple[np.ndarray, tuple[float, float], tuple[float, float]]:
+    shape = frame.shape[:2]
+    ratio = min(new_shape[0] / float(shape[0]), new_shape[1] / float(shape[1]))
+    new_unpad = (int(round(shape[1] * ratio)), int(round(shape[0] * ratio)))
+    dw = (new_shape[1] - new_unpad[0]) % stride
+    dh = (new_shape[0] - new_unpad[1]) % stride
+    dw /= 2.0
+    dh /= 2.0
+    if shape[::-1] != new_unpad:
+        frame = cv2.resize(frame, new_unpad, interpolation=cv2.INTER_LINEAR)
+    top = int(round(dh - 0.1))
+    bottom = int(round(dh + 0.1))
+    left = int(round(dw - 0.1))
+    right = int(round(dw + 0.1))
+    bordered = cv2.copyMakeBorder(frame, top, bottom, left, right, cv2.BORDER_CONSTANT, value=color)
+    return bordered, (ratio, ratio), (dw, dh)
+
+
+def _yolopv2_split_for_trace_model(torch_module, pred, anchor_grid):  # noqa: ANN001
+    def _make_grid(nx: int, ny: int):
+        yv, xv = torch_module.meshgrid(
+            torch_module.arange(ny, device=pred[0].device),
+            torch_module.arange(nx, device=pred[0].device),
+            indexing="ij",
+        )
+        return torch_module.stack((xv, yv), 2).view((1, 1, ny, nx, 2)).float()
+
+    output = []
+    strides = [8, 16, 32]
+    for index in range(3):
+        batch_size, _channels, ny, nx = pred[index].shape
+        pred[index] = pred[index].view(batch_size, 3, 85, ny, nx).permute(0, 1, 3, 4, 2).contiguous()
+        y = pred[index].sigmoid()
+        grid = _make_grid(nx, ny)
+        y[..., 0:2] = (y[..., 0:2] * 2.0 - 0.5 + grid) * strides[index]
+        y[..., 2:4] = (y[..., 2:4] * 2.0) ** 2 * anchor_grid[index]
+        output.append(y.view(batch_size, -1, 85))
+    return torch_module.cat(output, 1)
+
+
+def _yolopv2_driving_area_mask(torch_module, seg):  # noqa: ANN001
+    da_predict = seg[:, :, 12:372, :]
+    da_seg_mask = torch_module.nn.functional.interpolate(da_predict, scale_factor=2, mode="bilinear")
+    _, da_seg_mask = torch_module.max(da_seg_mask, 1)
+    return da_seg_mask.int().squeeze().cpu().numpy().astype(np.uint8)
+
+
+def _yolopv2_lane_line_mask(torch_module, lane):  # noqa: ANN001
+    ll_predict = lane[:, :, 12:372, :]
+    ll_seg_mask = torch_module.nn.functional.interpolate(ll_predict, scale_factor=2, mode="bilinear")
+    ll_seg_mask = torch_module.round(ll_seg_mask).squeeze(1)
+    return ll_seg_mask.int().squeeze().cpu().numpy().astype(np.uint8)
 
 
 class YoloDetectorModel:
@@ -382,6 +456,90 @@ class SixDRepNetFaceOrientationModel:
         )
 
 
+class MediaPipeFaceFatigueModel:
+    def __init__(
+        self,
+        *,
+        model_path: str | Path,
+        face_expand_ratio: float = 0.35,
+        min_face_detection_confidence: float = 0.5,
+        min_face_presence_confidence: float = 0.5,
+        min_tracking_confidence: float = 0.5,
+    ) -> None:
+        try:
+            import mediapipe as mp
+            from mediapipe.tasks import python
+            from mediapipe.tasks.python import vision
+        except ModuleNotFoundError as exc:
+            msg = "mediapipe bagimliligi eksik."
+            raise DependencyMissingError(msg) from exc
+        model_asset_path = Path(model_path)
+        if not model_asset_path.exists():
+            msg = f"Fatigue modeli bulunamadi: {model_asset_path}"
+            raise ModelArtifactError(msg)
+        self.face_expand_ratio = face_expand_ratio
+        self.mp = mp
+        self.vision = vision
+        self.landmarker = vision.FaceLandmarker.create_from_options(
+            vision.FaceLandmarkerOptions(
+                base_options=python.BaseOptions(model_asset_path=str(model_asset_path)),
+                running_mode=vision.RunningMode.VIDEO,
+                num_faces=1,
+                output_face_blendshapes=True,
+                output_facial_transformation_matrixes=False,
+                min_face_detection_confidence=min_face_detection_confidence,
+                min_face_presence_confidence=min_face_presence_confidence,
+                min_tracking_confidence=min_tracking_confidence,
+            )
+        )
+
+    def _expanded_face_bbox(
+        self,
+        face_bbox: BoundingBox,
+        frame_shape: tuple[int, int, int] | tuple[int, int],
+        *,
+        region_bbox: BoundingBox | None = None,
+    ) -> BoundingBox:
+        expanded = _expand_bbox(face_bbox, frame_shape, self.face_expand_ratio)
+        if region_bbox is None:
+            return expanded
+        return BoundingBox(
+            x_min=max(region_bbox.x_min, expanded.x_min),
+            y_min=max(region_bbox.y_min, expanded.y_min),
+            x_max=min(region_bbox.x_max, expanded.x_max),
+            y_max=min(region_bbox.y_max, expanded.y_max),
+        )
+
+    def predict_face(
+        self,
+        frame,
+        face_bbox: BoundingBox | None,
+        *,
+        timestamp_ms: int,
+        region_bbox: BoundingBox | None = None,
+    ) -> FaceFatigueResult | None:  # noqa: ANN001
+        if face_bbox is None:
+            return None
+        crop_bbox = self._expanded_face_bbox(face_bbox, frame.shape, region_bbox=region_bbox)
+        crop = frame[crop_bbox.y_min:crop_bbox.y_max, crop_bbox.x_min:crop_bbox.x_max]
+        if crop.size == 0:
+            return None
+        rgb_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+        mp_image = self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb_crop)
+        result = self.landmarker.detect_for_video(mp_image, int(timestamp_ms))
+        if not result.face_blendshapes:
+            return None
+        blendshape_scores = {item.category_name: float(item.score) for item in result.face_blendshapes[0]}
+        left = float(blendshape_scores.get("eyeBlinkLeft", 0.0))
+        right = float(blendshape_scores.get("eyeBlinkRight", 0.0))
+        return FaceFatigueResult(
+            face_present=True,
+            eye_closed_left=left,
+            eye_closed_right=right,
+            eye_closed_mean=(left + right) / 2.0,
+        )
+
+
 class FaceAnchorModel:
     def __init__(self, model_path: str | Path, min_confidence: float, image_size: int = 640) -> None:
         try:
@@ -588,6 +746,115 @@ class RoboflowSmokingDetectorModel:
         return results
 
 
+class LocalSmokingDetectorModel:
+    def __init__(
+        self,
+        model_path: str | Path,
+        score_threshold: float,
+        *,
+        image_size: int = 512,
+    ) -> None:
+        self.model = YoloDetectorModel(
+            model_path,
+            score_threshold,
+            class_names={"cigarette"},
+            image_size=image_size,
+        )
+
+    def predict_roi(self, frame, roi_bbox: BoundingBox | None) -> list[ObjectDetectionResult]:  # noqa: ANN001
+        if roi_bbox is None:
+            return []
+        crop = frame[roi_bbox.y_min:roi_bbox.y_max, roi_bbox.x_min:roi_bbox.x_max]
+        if crop.size == 0:
+            return []
+        detections = self.model.predict(crop)
+        results: list[ObjectDetectionResult] = []
+        for detection in detections:
+            results.append(
+                ObjectDetectionResult(
+                    label=detection.label,
+                    confidence=detection.confidence,
+                    bbox=BoundingBox(
+                        x_min=roi_bbox.x_min + detection.bbox.x_min,
+                        y_min=roi_bbox.y_min + detection.bbox.y_min,
+                        x_max=roi_bbox.x_min + detection.bbox.x_max,
+                        y_max=roi_bbox.y_min + detection.bbox.y_max,
+                    ),
+                )
+            )
+        if len(results) <= 1:
+            return results
+        return [max(results, key=lambda item: item.confidence)]
+
+
+class YoloPv2RoadGeometryModel:
+    def __init__(
+        self,
+        model_path: str | Path,
+        *,
+        image_size: int = 640,
+        working_width: int = 1280,
+        working_height: int = 720,
+    ) -> None:
+        try:
+            import torch
+        except ModuleNotFoundError as exc:
+            msg = "torch bagimliligi eksik."
+            raise DependencyMissingError(msg) from exc
+        model_asset_path = Path(model_path)
+        if not model_asset_path.exists():
+            msg = f"YOLOPv2 modeli bulunamadi: {model_asset_path}"
+            raise ModelArtifactError(msg)
+        self.torch = torch
+        self.device, self.device_name = _resolve_torch_device()
+        self.image_size = max(320, int(image_size))
+        self.working_width = max(640, int(working_width))
+        self.working_height = max(360, int(working_height))
+        self.model = torch.jit.load(str(model_asset_path), map_location=self.device)
+        self.model = self.model.to(self.device)
+        self.half = self.device_name.startswith("cuda")
+        if self.half:
+            self.model.half()
+        self.model.eval()
+
+    def predict_frame(self, frame: np.ndarray) -> RoadGeometryResult:
+        working_frame = cv2.resize(
+            frame,
+            (self.working_width, self.working_height),
+            interpolation=cv2.INTER_LINEAR,
+        )
+        boxed, _ratio, _pad = _yolopv2_letterbox(working_frame, (self.image_size, self.image_size))
+        image = boxed[:, :, ::-1].transpose(2, 0, 1)
+        image = np.ascontiguousarray(image)
+        tensor = self.torch.from_numpy(image).to(self.device)
+        tensor = tensor.half() if self.half else tensor.float()
+        tensor /= 255.0
+        if tensor.ndimension() == 3:
+            tensor = tensor.unsqueeze(0)
+        with self.torch.no_grad():
+            (pred_and_anchor, seg, lane) = self.model(tensor)
+        pred, anchor_grid = pred_and_anchor
+        _ = _yolopv2_split_for_trace_model(self.torch, pred, anchor_grid)
+        drivable_mask = _yolopv2_driving_area_mask(self.torch, seg)
+        lane_mask = _yolopv2_lane_line_mask(self.torch, lane)
+        if working_frame.shape[:2] != frame.shape[:2]:
+            drivable_mask = cv2.resize(
+                drivable_mask,
+                (frame.shape[1], frame.shape[0]),
+                interpolation=cv2.INTER_NEAREST,
+            )
+            lane_mask = cv2.resize(
+                lane_mask,
+                (frame.shape[1], frame.shape[0]),
+                interpolation=cv2.INTER_NEAREST,
+            )
+        return RoadGeometryResult(
+            lane_mask=(lane_mask > 0).astype(np.uint8),
+            drivable_mask=(drivable_mask > 0).astype(np.uint8),
+            working_frame=working_frame,
+        )
+
+
 class PaddleOCROnnxModel:
     def __init__(
         self,
@@ -697,52 +964,3 @@ class PaddleOCROnnxModel:
                 interpolation=cv2.INTER_CUBIC,
             )
         return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-
-
-class BehaviorModel:
-    def __init__(self, weights_path: Path) -> None:
-        if not weights_path.exists():
-            msg = f"Davranis agirligi bulunamadi: {weights_path}"
-            raise ModelArtifactError(msg)
-        try:
-            import torch
-        except ModuleNotFoundError as exc:
-            msg = "torch bagimliligi eksik."
-            raise DependencyMissingError(msg) from exc
-        self.device, _device_name = _resolve_torch_device()
-        checkpoint = torch.load(weights_path, map_location=self.device)
-        self.index_to_label = {index: label for label, index in checkpoint["label_to_index"].items()}
-        self.torch = torch
-        self.image_size = int(checkpoint["config"]["model"]["image_size"])
-        self.clip_length = int(checkpoint["config"]["model"].get("clip_length", 1))
-        self.model_type = str(checkpoint.get("model_type", "mobilenet"))
-        if self.model_type != "tsm":
-            msg = f"Canonical davranis modeli TSM olmali, gelen tur: {self.model_type}"
-            raise ModelArtifactError(msg)
-        self.model = build_tsm_model(
-            len(self.index_to_label),
-            num_segments=self.clip_length,
-            pretrained=False,
-        ).to(self.device)
-        self.model.load_state_dict(checkpoint["state_dict"])
-        self.model.eval()
-
-    def predict(self, frame_or_frames) -> BehaviorResult:  # noqa: ANN001
-        if frame_or_frames is None or not isinstance(frame_or_frames, list) or len(frame_or_frames) < self.clip_length:
-            return BehaviorResult(label="normal", confidence=0.0)
-        frames = frame_or_frames[-self.clip_length :]
-        tensors = []
-        for frame in frames:
-            if frame is None or getattr(frame, "size", 0) == 0:
-                return BehaviorResult(label="normal", confidence=0.0)
-            image = cv2.resize(frame, (self.image_size, self.image_size))
-            tensors.append(self.torch.from_numpy(image.transpose(2, 0, 1)).float() / 255.0)
-        tensor = self.torch.stack(tensors, dim=0).unsqueeze(0).to(self.device)
-        with self.torch.no_grad():
-            logits = self.model(tensor)
-            probabilities = logits.softmax(1)
-            confidence, index = probabilities.max(1)
-        return BehaviorResult(
-            label=self.index_to_label[int(index.item())],
-            confidence=float(confidence.item()),
-        )

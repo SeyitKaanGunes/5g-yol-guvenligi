@@ -112,7 +112,6 @@ def build_pipeline(config_path: Path, *, face_expand_ratio: float) -> tuple[Offl
         ),
         smoking_detector=NoopSmokingDetector(),
         cabin_object_detector=NoopCabinObjectDetector(),
-        behavior_model=NoopBehaviorModel(),
         ocr_model=NoopOCRModel(),
         qod_scorer=NoopQodScorer(),
         model_version="face-orientation-benchmark",
@@ -164,8 +163,6 @@ def build_pipeline(config_path: Path, *, face_expand_ratio: float) -> tuple[Offl
         phone_required_hits=int(phone_config["required_hits"]),
         phone_window_frames=int(phone_config["window_frames"]),
         phone_confidence_threshold=float(phone_config["score_threshold"]),
-        phone_behavior_threshold=float(phone_config["behavior_threshold"]),
-        behavior_clip_length=8,
     )
     model = SixDRepNetFaceOrientationModel(face_expand_ratio=face_expand_ratio)
     return (

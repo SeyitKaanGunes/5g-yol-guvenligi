@@ -27,6 +27,16 @@ def test_make_mouth_roi_clips_to_region() -> None:
     assert mouth.y_max <= region.y_max
 
 
+def test_make_mouth_roi_expands_toward_face_direction() -> None:
+    face = BoundingBox(x_min=40, y_min=20, x_max=60, y_max=50)
+    region = BoundingBox(x_min=0, y_min=0, x_max=120, y_max=90)
+    neutral = make_mouth_roi(face, face_direction=None, region_bbox=region, frame_shape=(90, 120, 3))
+    right = make_mouth_roi(face, face_direction="sag", region_bbox=region, frame_shape=(90, 120, 3))
+    left = make_mouth_roi(face, face_direction="sol", region_bbox=region, frame_shape=(90, 120, 3))
+    assert right.x_max > neutral.x_max
+    assert left.x_min < neutral.x_min
+
+
 def test_bbox_center_ratios_returns_normalized_center() -> None:
     bbox = BoundingBox(x_min=20, y_min=30, x_max=40, y_max=50)
     roi = BoundingBox(x_min=0, y_min=0, x_max=100, y_max=100)

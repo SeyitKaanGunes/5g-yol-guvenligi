@@ -20,7 +20,6 @@ class ManifestRecord(BaseModel):
     vehicle_bbox: BoundingBox | None = None
     plate_bbox: BoundingBox | None = None
     plate_text: str | None = None
-    behavior_label: Literal["normal", "smoking", "phone_call", "unsafe_weaving"] | None = None
+    behavior_label: Literal["normal", "smoking", "phone_call"] | None = None
     restricted: bool
     license_tag: str = Field(min_length=1)
-
