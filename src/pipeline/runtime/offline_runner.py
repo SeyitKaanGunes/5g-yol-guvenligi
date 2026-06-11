@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import statistics
+import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -38,7 +41,11 @@ from pipeline.runtime.components import (
 from pipeline.runtime.fatigue import FatigueFrameMetrics, build_fatigue_state, update_fatigue_metrics, GREEN, YELLOW, RED
 from pipeline.runtime.face_orientation import classify_face_orientation, median_orientation
 from pipeline.runtime.qod import QodScorer
-from pipeline.runtime.scene_geometry_v2 import SceneCalibrationV2 as SceneCalibration, bootstrap_scene_calibration_v2 as bootstrap_scene_calibration
+from pipeline.runtime.scene_geometry_v2 import (
+    SceneCalibrationV2 as SceneCalibration,
+    SceneGeometryBootstrapV2,
+    bootstrap_scene_calibration_v2 as bootstrap_scene_calibration,
+)
 from pipeline.runtime.speed_gates import (
     SpeedGate,
     SpeedGateMetrics as KinematicMetrics,
@@ -47,6 +54,10 @@ from pipeline.runtime.speed_gates import (
     build_track_gate_state as build_track_kinematics_state,
     clear_track_gate_state as clear_track_kinematics_state,
     update_track_speed_gates,
+)
+from pipeline.runtime.plate_metric_speed import (
+    PlateMetricSpeedEstimator,
+    PlateMetricSpeedResult,
 )
 from pipeline.runtime.tracker import Track, TrackManager
 from pipeline.runtime.cigarette_debug import clip_bbox_to_region, make_mouth_roi
@@ -97,6 +108,226 @@ class CabinCacheState:
     boxes: list[ObjectDetectionResult] = field(default_factory=list)
     records: list[SupportingObjectRecord] = field(default_factory=list)
     expires_at_ms: int = 0
+
+
+@dataclass(slots=True)
+class RuntimeModelBundle:
+    config: dict[str, Any]
+    config_signature: str
+    qod_scorer: QodScorer
+    vehicle_detector: Any
+    plate_detector: Any
+    face_anchor_model: Any
+    phone_detector: Any
+    smoking_detector: Any
+    cabin_object_detector: Any
+    face_orientation_model: Any
+    fatigue_model: Any
+    ocr_model: Any
+
+
+class RuntimeModelCache:
+    """Caches heavyweight model/session objects while keeping per-run pipeline state fresh."""
+
+    def __init__(self, *, project_root: Path | None = None, config_path: Path | None = None) -> None:
+        self.project_root = (project_root or Path.cwd()).resolve()
+        self.config_path = config_path
+        self._lock = threading.RLock()
+        self._bundle: RuntimeModelBundle | None = None
+        self._scene_calibrations: dict[tuple[str, str], SceneCalibration] = {}
+
+    def get_bundle(self, config_path: Path | None = None) -> RuntimeModelBundle:
+        resolved_config = _resolve_runtime_config_path(self.project_root, config_path or self.config_path)
+        signature = _config_signature(resolved_config)
+        with self._lock:
+            if self._bundle is not None and self._bundle.config_signature == signature:
+                return self._bundle
+            load_project_env(self.project_root)
+            config = load_yaml(resolved_config)
+            _validate_runtime_config(config)
+            self._bundle = _build_runtime_model_bundle(config, self.project_root, signature)
+            self._scene_calibrations.clear()
+            return self._bundle
+
+    def get_scene_calibration(self, input_path: Path, bundle: RuntimeModelBundle) -> SceneCalibration:
+        source_key = _source_signature(input_path)
+        cache_key = (bundle.config_signature, source_key)
+        with self._lock:
+            cached = self._scene_calibrations.get(cache_key)
+            if cached is not None:
+                return cached
+            config = bundle.config
+            scene_geometry_config = config["scene_geometry"]
+            tracker_config = config["tracker"]
+            calibration = bootstrap_scene_calibration(
+                input_path=input_path,
+                vehicle_detector=bundle.vehicle_detector,
+                tracker_config=tracker_config,
+                sample_every_n_frames=int(config["pipeline"]["sample_every_n_frames"]),
+                calibration_bootstrap_frames=int(scene_geometry_config["calibration_bootstrap_frames"]),
+                low_quality_width=int(config["pipeline"]["low_quality"]["width"]),
+                low_quality_height=int(config["pipeline"]["low_quality"]["height"]),
+                min_calibration_confidence=float(scene_geometry_config["min_calibration_confidence"]),
+            )
+            self._scene_calibrations[cache_key] = calibration
+            return calibration
+
+    def warmup_sources(self, sources: list[Path], config_path: Path | None = None) -> dict[str, Any]:
+        started = time.perf_counter()
+        bundle = self.get_bundle(config_path)
+        warmed: list[str] = []
+        for source in sources:
+            if source.exists():
+                self.get_scene_calibration(source, bundle)
+                warmed.append(str(source))
+        return {
+            "status": "ready",
+            "warmed_sources": warmed,
+            "elapsed_ms": int(round((time.perf_counter() - started) * 1000.0)),
+        }
+
+    def warmup_models(self, config_path: Path | None = None) -> dict[str, Any]:
+        started = time.perf_counter()
+        self.get_bundle(config_path)
+        return {
+            "status": "models_ready",
+            "elapsed_ms": int(round((time.perf_counter() - started) * 1000.0)),
+        }
+
+
+def _resolve_runtime_config_path(project_root: Path, config_path: Path | None) -> Path:
+    path = config_path or Path("configs/runtime.yaml")
+    if not path.is_absolute():
+        path = project_root / path
+    return path.resolve()
+
+
+def _config_signature(config_path: Path) -> str:
+    if not config_path.exists():
+        return str(config_path)
+    stat = config_path.stat()
+    return f"{config_path}:{stat.st_mtime_ns}:{stat.st_size}"
+
+
+def _source_signature(input_path: Path) -> str:
+    resolved = input_path.resolve()
+    if not resolved.exists():
+        return str(resolved)
+    stat = resolved.stat()
+    return f"{resolved}:{stat.st_mtime_ns}:{stat.st_size}"
+
+
+def _resolve_runtime_path(project_root: Path, value: Any) -> Path:
+    path = Path(str(value))
+    if not path.is_absolute():
+        path = project_root / path
+    return path
+
+
+def _validate_runtime_config(config: dict[str, Any]) -> None:
+    if str(config.get("tracker_backend")) != "bytetrack":
+        msg = f"Canonical tracker backend 'bytetrack' olmali: {config.get('tracker_backend')}"
+        raise ModelArtifactError(msg)
+    if str(config.get("ocr_backend")) != "paddleocr_onnx":
+        msg = f"Canonical OCR backend 'paddleocr_onnx' olmali: {config.get('ocr_backend')}"
+        raise ModelArtifactError(msg)
+
+
+def _empty_scene_calibration(reason: str = "calibration_warming_up") -> SceneCalibration:
+    return SceneCalibration(
+        ready=False,
+        confidence=0.0,
+        reason=reason,
+        sampled_frames=0,
+        track_point_count=0,
+        stripe_count=0,
+    )
+
+
+def _build_runtime_model_bundle(config: dict[str, Any], project_root: Path, signature: str) -> RuntimeModelBundle:
+    vehicle_config = config["vehicle_detector"]
+    plate_config = config["plate_detector"]
+    driver_anchor_config = config["driver_anchor"]
+    face_orientation_config = config["face_orientation"]
+    fatigue_config = config["fatigue"]
+    phone_config = config["phone_detector"]
+    smoking_config = config["smoking_detector"]
+    cabin_object_config = config["cabin_object_detector"]
+    ocr_config = config["ocr_consensus"]
+
+    plate_model_path = _resolve_runtime_path(project_root, plate_config["model_path"])
+    anchor_model_path = _resolve_runtime_path(project_root, driver_anchor_config["model_path"])
+    fatigue_model_path = _resolve_runtime_path(project_root, fatigue_config["model_path"])
+    ocr_det_model_path = _resolve_runtime_path(project_root, ocr_config["det_model_path"])
+    ocr_rec_model_path = _resolve_runtime_path(project_root, ocr_config["rec_model_path"])
+    ocr_dict_path = _resolve_runtime_path(project_root, ocr_config["rec_char_dict_path"])
+    smoking_model_path = _resolve_runtime_path(project_root, smoking_config["model_path"])
+    if not smoking_model_path.exists():
+        msg = f"Smoking detector modeli bulunamadi: {smoking_model_path}"
+        raise ModelArtifactError(msg)
+    cabin_model_path = _resolve_runtime_path(project_root, cabin_object_config["model_path"])
+
+    return RuntimeModelBundle(
+        config=config,
+        config_signature=signature,
+        qod_scorer=QodScorer(str(config["qod_config"])),
+        vehicle_detector=DetectorModel(
+            model_path=str(vehicle_config["model_path"]),
+            score_threshold=float(vehicle_config["score_threshold"]),
+            class_names=list(vehicle_config["class_names"]),
+            image_size=int(vehicle_config["image_size"]),
+        ),
+        plate_detector=PlateDetectorModel(
+            model_path=plate_model_path,
+            score_threshold=float(plate_config["score_threshold"]),
+            image_size=int(plate_config["image_size"]),
+        ),
+        face_anchor_model=FaceAnchorModel(
+            model_path=anchor_model_path,
+            min_confidence=float(driver_anchor_config["min_confidence"]),
+            image_size=int(driver_anchor_config["image_size"]),
+        ),
+        phone_detector=PhoneDetectorModel(
+            model_path=str(phone_config["model_path"]),
+            score_threshold=float(phone_config["score_threshold"]),
+            image_size=int(phone_config["image_size"]),
+            class_name=str(phone_config["class_name"]),
+        ),
+        smoking_detector=LocalSmokingDetectorModel(
+            model_path=smoking_model_path,
+            score_threshold=float(smoking_config["score_threshold"]),
+            image_size=int(smoking_config["image_size"]),
+        ),
+        cabin_object_detector=YoloWorldCabinObjectModel(
+            model_path=cabin_model_path,
+            prompts=[str(item) for item in cabin_object_config["prompts"]],
+            score_threshold=float(cabin_object_config["score_threshold"]),
+            image_size=int(cabin_object_config["image_size"]),
+        ),
+        face_orientation_model=SixDRepNetFaceOrientationModel(
+            face_expand_ratio=float(face_orientation_config["face_expand_ratio"]),
+        ),
+        fatigue_model=MediaPipeFaceFatigueModel(
+            model_path=fatigue_model_path,
+            face_expand_ratio=float(fatigue_config["face_expand_ratio"]),
+            min_face_detection_confidence=float(fatigue_config["min_face_detection_confidence"]),
+            min_face_presence_confidence=float(fatigue_config["min_face_presence_confidence"]),
+            min_tracking_confidence=float(fatigue_config["min_tracking_confidence"]),
+        ),
+        ocr_model=PaddleOCROnnxModel(
+            allowlist=str(ocr_config["allowlist"]),
+            min_text_length=int(ocr_config["min_text_length"]),
+            max_text_length=int(ocr_config["max_text_length"]),
+            min_confidence=float(ocr_config["min_confidence"]),
+            bbox_expand_ratio=float(ocr_config["bbox_expand_ratio"]),
+            clahe_clip_limit=float(ocr_config["clahe_clip_limit"]),
+            bilateral_diameter=int(ocr_config["bilateral_diameter"]),
+            upscale_factor=float(ocr_config["upscale_factor"]),
+            det_model_path=ocr_det_model_path,
+            rec_model_path=ocr_rec_model_path,
+            rec_char_dict_path=ocr_dict_path,
+        ),
+    )
 
 
 class OfflinePipeline:
@@ -196,6 +427,7 @@ class OfflinePipeline:
         fatigue_red_perclos_threshold: float = 0.35,
         fatigue_yellow_closure_ms: int = 600,
         fatigue_red_closure_ms: int = 800,
+        fatigue_timestamp_offset_ms: int = 0,
         trajectory_history_frames: int = 24,
         speed_window_frames: int = 6,
         contact_point_window_frames: int = 3,
@@ -207,7 +439,14 @@ class OfflinePipeline:
         reverse_longitudinal_tolerance_m: float = 0.15,
         min_gate_dt_s: float = 0.20,
         max_gate_dt_s: float = 5.0,
+        max_valid_speed_kmh: float | None = None,
         dangerous_driving_speed_threshold_kmh: float = 12.0,
+        plate_metric_config: dict[str, Any] | None = None,
+        enable_async_scene_calibration: bool = False,
+        async_scene_calibration_bootstrap_frames: int = 12,
+        async_scene_max_calibration_bootstrap_frames: int = 60,
+        async_scene_min_calibration_confidence: float = 0.50,
+        async_scene_max_attempts: int = 4,
         ocr_consensus_window_frames: int = 7,
         min_vehicle_visible_ratio: float = 0.85,
     ) -> None:
@@ -314,6 +553,7 @@ class OfflinePipeline:
         self.fatigue_red_perclos_threshold = fatigue_red_perclos_threshold
         self.fatigue_yellow_closure_ms = fatigue_yellow_closure_ms
         self.fatigue_red_closure_ms = fatigue_red_closure_ms
+        self.fatigue_timestamp_offset_ms = fatigue_timestamp_offset_ms
         self.trajectory_history_frames = max(2, int(trajectory_history_frames))
         self.speed_window_frames = max(1, int(speed_window_frames))
         self.contact_point_window_frames = max(1, int(contact_point_window_frames))
@@ -325,7 +565,44 @@ class OfflinePipeline:
         self.reverse_longitudinal_tolerance_m = float(reverse_longitudinal_tolerance_m)
         self.min_gate_dt_s = float(min_gate_dt_s)
         self.max_gate_dt_s = float(max_gate_dt_s)
+        self.max_valid_speed_kmh = None if max_valid_speed_kmh is None else float(max_valid_speed_kmh)
         self.dangerous_driving_speed_threshold_kmh = float(dangerous_driving_speed_threshold_kmh)
+        # Plate-metric speed: physically-grounded speed from the known plate width
+        # (Z = f*W/w_px), independent of the zebra/gate ground-plane calibration.
+        # When it yields a confident estimate it is preferred over the gate speed;
+        # otherwise the gate speed (or fail-closed suppression) is kept.
+        plate_metric_settings = dict(plate_metric_config or {})
+        self.plate_metric_estimator: PlateMetricSpeedEstimator | None = None
+        self.plate_metric_prefer_over_gate = False
+        self.plate_metric_reuse_ttl_ms = 0.0
+        self._plate_metric_cache: dict[str, tuple[float, PlateMetricSpeedResult]] = {}
+        if bool(plate_metric_settings.get("enabled", False)) and plate_metric_settings.get("focal_px"):
+            self.plate_metric_estimator = PlateMetricSpeedEstimator(
+                focal_px=float(plate_metric_settings["focal_px"]),
+                plate_width_m=float(plate_metric_settings.get("plate_width_m", 0.520)),
+                focal_calibration_frame_width_px=(
+                    float(plate_metric_settings["focal_calibration_frame_width_px"])
+                    if plate_metric_settings.get("focal_calibration_frame_width_px")
+                    else None
+                ),
+                min_plate_width_px=float(plate_metric_settings.get("min_plate_width_px", 28.0)),
+                window_s=float(plate_metric_settings.get("window_s", 0.6)),
+                min_observations=int(plate_metric_settings.get("min_observations", 8)),
+                min_windows=int(plate_metric_settings.get("min_windows", 3)),
+                history_seconds=float(plate_metric_settings.get("history_seconds", 2.5)),
+                require_gradient_refine=bool(plate_metric_settings.get("require_gradient_refine", True)),
+                max_speed_kmh=float(plate_metric_settings.get("max_speed_kmh", 200.0)),
+            )
+            self.plate_metric_prefer_over_gate = bool(plate_metric_settings.get("prefer_over_gate", True))
+            self.plate_metric_reuse_ttl_ms = float(plate_metric_settings.get("reuse_ttl_ms", 800.0))
+        self.async_scene_calibration_enabled = bool(enable_async_scene_calibration) and not self.scene_calibration.ready
+        self.async_scene_calibration_bootstrap_frames = max(1, int(async_scene_calibration_bootstrap_frames))
+        self.async_scene_max_bootstrap_frames = max(
+            self.async_scene_calibration_bootstrap_frames,
+            int(async_scene_max_calibration_bootstrap_frames),
+        )
+        self.async_scene_min_calibration_confidence = float(async_scene_min_calibration_confidence)
+        self.async_scene_max_attempts = max(1, int(async_scene_max_attempts))
         self.ocr_consensus_window_frames = ocr_consensus_window_frames
         self.min_vehicle_visible_ratio = min_vehicle_visible_ratio
         self.phone_history: dict[str, deque[bool]] = {}
@@ -342,11 +619,23 @@ class OfflinePipeline:
         self.trajectory_metrics: list[dict[str, object]] = []
         self.speed_metrics: list[dict[str, object]] = []
         self.kinematics_state: dict[str, TrackKinematicsState] = {}
+        self.pending_contact_history: dict[str, deque[tuple[int, tuple[float, float]]]] = {}
         self.speed_gates: list[SpeedGate] = build_speed_gates(
             self.scene_calibration,
             gate_stride_intervals=self.speed_gate_stride_intervals,
             min_gate_count=2,
         )
+        self._async_scene_lock = threading.Lock()
+        self._async_scene_bootstrap: SceneGeometryBootstrapV2 | None = (
+            SceneGeometryBootstrapV2(calibration_bootstrap_frames=self.async_scene_max_bootstrap_frames)
+            if self.async_scene_calibration_enabled
+            else None
+        )
+        self._async_scene_worker: threading.Thread | None = None
+        self._async_scene_result: SceneCalibration | None = None
+        self._async_scene_attempts = 0
+        self._async_scene_next_bootstrap_frames = self.async_scene_calibration_bootstrap_frames
+        self._async_scene_error: str | None = None
         self.ocr_history: dict[str, deque[OCRResult]] = {}
         self.anchor_state: dict[str, DriverAnchorState] = {}
         self.track_sample_counts: dict[str, int] = {}
@@ -418,6 +707,222 @@ class OfflinePipeline:
             velocity_px=track.velocity_px,
             state=track.state,
             updated_in_frame=track.updated_in_frame,
+        )
+
+    def _source_tracks_for_scene_calibration(self, selection, low_frame: np.ndarray, source_frame: np.ndarray) -> list[Track]:  # noqa: ANN001
+        preferred_tracks = selection.active_tracks if selection.active_tracks else selection.visible_tracks
+        return [self._scale_track(track, low_frame, source_frame) for track in preferred_tracks]
+
+    def _maybe_feed_async_scene_calibration(self, calibration_frame: np.ndarray, calibration_tracks: list[Track]) -> None:
+        if not self.async_scene_calibration_enabled or self.scene_calibration.ready:
+            return
+        self._poll_async_scene_calibration()
+        bootstrap = self._async_scene_bootstrap
+        if bootstrap is None:
+            return
+        bootstrap.add_sample(calibration_frame, calibration_tracks)
+        self._maybe_start_async_scene_calibration()
+
+    def _clone_async_scene_bootstrap(self) -> SceneGeometryBootstrapV2 | None:
+        source = self._async_scene_bootstrap
+        if source is None or int(getattr(source, "sampled_frames", 0)) <= 0:
+            return None
+        snapshot = SceneGeometryBootstrapV2(
+            calibration_bootstrap_frames=int(getattr(source, "sampled_frames", self._async_scene_next_bootstrap_frames)),
+        )
+        snapshot.sampled_frames = int(getattr(source, "sampled_frames", 0))
+        snapshot.track_points = list(getattr(source, "track_points", []))
+        background_gray = getattr(source, "background_gray", None)
+        snapshot.background_gray = None if background_gray is None else background_gray.copy()
+        snapshot.frame_shape = getattr(source, "frame_shape", None)
+        return snapshot
+
+    def _maybe_start_async_scene_calibration(self) -> None:
+        bootstrap = self._async_scene_bootstrap
+        if bootstrap is None or self.scene_calibration.ready:
+            return
+        if self._async_scene_worker is not None and self._async_scene_worker.is_alive():
+            return
+        if self._async_scene_attempts >= self.async_scene_max_attempts:
+            return
+        if int(getattr(bootstrap, "sampled_frames", 0)) < self._async_scene_next_bootstrap_frames:
+            return
+        snapshot = self._clone_async_scene_bootstrap()
+        if snapshot is None:
+            return
+        self._start_async_scene_calibration(snapshot)
+
+    def _start_async_scene_calibration(self, bootstrap: SceneGeometryBootstrapV2) -> None:
+        if self._async_scene_worker is not None and self._async_scene_worker.is_alive():
+            return
+
+        def worker() -> None:
+            try:
+                calibration = bootstrap.finalize(
+                    min_calibration_confidence=self.async_scene_min_calibration_confidence,
+                    use_globustvp=False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                calibration = _empty_scene_calibration(f"async_calibration_failed:{exc}")
+            with self._async_scene_lock:
+                self._async_scene_result = calibration
+
+        self._async_scene_worker = threading.Thread(target=worker, name="scene-calibration-live", daemon=True)
+        self._async_scene_worker.start()
+
+    def _poll_async_scene_calibration(self) -> None:
+        if not self.async_scene_calibration_enabled:
+            return
+        with self._async_scene_lock:
+            calibration = self._async_scene_result
+            self._async_scene_result = None
+        if calibration is None:
+            return
+        self._async_scene_attempts += 1
+        self.scene_calibration = calibration
+        self.speed_gates = build_speed_gates(
+            self.scene_calibration,
+            gate_stride_intervals=self.speed_gate_stride_intervals,
+            min_gate_count=2,
+        )
+        if calibration.ready and self.speed_gates:
+            self.async_scene_calibration_enabled = False
+            self._backfill_kinematics_after_calibration()
+            return
+        if self._async_scene_attempts >= self.async_scene_max_attempts:
+            self.async_scene_calibration_enabled = False
+            return
+        self._async_scene_next_bootstrap_frames = min(
+            self.async_scene_calibration_bootstrap_frames * (2 ** self._async_scene_attempts),
+            self.async_scene_max_bootstrap_frames,
+        )
+        self._maybe_start_async_scene_calibration()
+
+    def _backfill_kinematics_after_calibration(self) -> None:
+        self._refresh_live_gate_span_from_pending_history()
+        self.kinematics_state = {}
+        for track_id, points in list(self.pending_contact_history.items()):
+            state = self.kinematics_state.setdefault(
+                track_id,
+                build_track_kinematics_state(
+                    trajectory_history_frames=self.trajectory_history_frames,
+                    speed_window_frames=self.speed_window_frames,
+                    contact_point_window_frames=self.contact_point_window_frames,
+                ),
+            )
+            for timestamp_ms, image_point in points:
+                update_track_speed_gates(
+                    state,
+                    calibration=self.scene_calibration,
+                    gates=self.speed_gates,
+                    image_point=image_point,
+                    timestamp_ms=timestamp_ms,
+                    speed_ema_alpha=self.speed_ema_alpha,
+                    max_longitudinal_accel_kmh_per_s=self.max_longitudinal_accel_mps2 * 3.6,
+                    required_adjacent_intervals=self.required_adjacent_intervals,
+                    reverse_longitudinal_tolerance_m=self.reverse_longitudinal_tolerance_m,
+                    min_gate_dt_s=self.min_gate_dt_s,
+                    max_gate_dt_s=self.max_gate_dt_s,
+                )
+
+    def _record_pending_contact_point(
+        self,
+        *,
+        track_id: str,
+        image_point: tuple[float, float],
+        timestamp_ms: int,
+    ) -> None:
+        history = self.pending_contact_history.setdefault(
+            track_id,
+            deque(maxlen=max(self.trajectory_history_frames * 2, self.speed_window_frames * 4, 12)),
+        )
+        history.append((timestamp_ms, image_point))
+
+    def _projected_history_speed_seed_kmh(self, track_id: str) -> float | None:
+        if not self.scene_calibration.ready:
+            return None
+        points = list(self.pending_contact_history.get(track_id, []))
+        if len(points) < 8:
+            return None
+        projected: list[tuple[int, float]] = []
+        for timestamp_ms, image_point in points:
+            world_point = self.scene_calibration.project_ground_point(image_point)
+            if world_point is not None:
+                projected.append((int(timestamp_ms), float(world_point[1])))
+        if len(projected) < 8:
+            return None
+        if (projected[-1][0] - projected[0][0]) < 4800:
+            return None
+        positive_steps = 0
+        total_steps = 0
+        for (_prev_ts, prev_y), (_cur_ts, cur_y) in zip(projected[:-1], projected[1:]):
+            total_steps += 1
+            if cur_y >= prev_y - float(self.reverse_longitudinal_tolerance_m):
+                positive_steps += 1
+        if total_steps == 0 or (positive_steps / total_steps) < 0.75:
+            return None
+        speeds: list[float] = []
+        for first_index, (first_ts, first_y) in enumerate(projected):
+            for second_ts, second_y in projected[first_index + 1:]:
+                delta_s = (second_ts - first_ts) / 1000.0
+                if delta_s < 1.5:
+                    continue
+                if delta_s > 4.0:
+                    break
+                delta_m = second_y - first_y
+                if delta_m <= 0.5:
+                    continue
+                speeds.append(float(delta_m / delta_s) * 3.6)
+        if len(speeds) < 12:
+            return None
+        speeds.sort()
+        seed_speed = float(speeds[int((len(speeds) - 1) * 0.20)])
+        if seed_speed < 5.0 or seed_speed > 80.0:
+            return None
+        if seed_speed >= self.dangerous_driving_speed_threshold_kmh:
+            return None
+        return seed_speed
+
+    def _refresh_live_gate_span_from_pending_history(self) -> None:
+        if not self.scene_calibration.ready:
+            return
+        longitudinal_values: list[float] = []
+        lateral_values: list[float] = []
+        for points in self.pending_contact_history.values():
+            for _timestamp_ms, image_point in points:
+                world_point = self.scene_calibration.project_ground_point(image_point)
+                if world_point is None:
+                    continue
+                lateral_values.append(float(world_point[0]))
+                longitudinal_values.append(float(world_point[1]))
+        if len(longitudinal_values) < 2:
+            return
+        old_min = self.scene_calibration.track_longitudinal_min_m
+        old_max = self.scene_calibration.track_longitudinal_max_m
+        new_min = float(min(longitudinal_values)) if old_min is None else min(float(old_min), float(min(longitudinal_values)))
+        new_max = float(max(longitudinal_values)) if old_max is None else max(float(old_max), float(max(longitudinal_values)))
+        changed = old_min is None or old_max is None or abs(new_min - float(old_min)) > 0.05 or abs(new_max - float(old_max)) > 0.05
+        if not changed:
+            return
+        self.scene_calibration.track_longitudinal_min_m = new_min
+        self.scene_calibration.track_longitudinal_max_m = new_max
+        if lateral_values:
+            old_lateral_min = self.scene_calibration.track_lateral_min_m
+            old_lateral_max = self.scene_calibration.track_lateral_max_m
+            self.scene_calibration.track_lateral_min_m = (
+                float(min(lateral_values))
+                if old_lateral_min is None
+                else min(float(old_lateral_min), float(min(lateral_values)))
+            )
+            self.scene_calibration.track_lateral_max_m = (
+                float(max(lateral_values))
+                if old_lateral_max is None
+                else max(float(old_lateral_max), float(max(lateral_values)))
+            )
+        self.speed_gates = build_speed_gates(
+            self.scene_calibration,
+            gate_stride_intervals=self.speed_gate_stride_intervals,
+            min_gate_count=2,
         )
 
     def _world_segment_to_image(
@@ -674,6 +1179,9 @@ class OfflinePipeline:
         self.support_promotion_until.pop(track_id, None)
         self.plate_runtime_state.pop(track_id, None)
         self.ocr_history.pop(track_id, None)
+        self._plate_metric_cache.pop(track_id, None)
+        if self.plate_metric_estimator is not None:
+            self.plate_metric_estimator.reset_track(track_id)
         kinematics_state = self.kinematics_state.get(track_id)
         if kinematics_state is not None:
             clear_track_kinematics_state(kinematics_state)
@@ -982,7 +1490,7 @@ class OfflinePipeline:
         prediction = self.fatigue_model.predict_face(
             frame,
             face_anchor_bbox,
-            timestamp_ms=timestamp_ms,
+            timestamp_ms=timestamp_ms + self.fatigue_timestamp_offset_ms,
             region_bbox=vehicle_bbox,
         )
         state = self.fatigue_state.setdefault(track_id, build_fatigue_state(perclos_window_frames))
@@ -1010,6 +1518,7 @@ class OfflinePipeline:
             state = self.kinematics_state.get(track_id)
             if state is not None:
                 clear_track_kinematics_state(state)
+            self.pending_contact_history.pop(track_id, None)
             return KinematicMetrics(
                 valid=False,
                 speed_valid=False,
@@ -1035,7 +1544,30 @@ class OfflinePipeline:
             (vehicle_bbox.x_min + vehicle_bbox.x_max) / 2.0,
             float(vehicle_bbox.y_max),
         )
-        return update_track_speed_gates(
+        self._record_pending_contact_point(
+            track_id=track_id,
+            image_point=image_point,
+            timestamp_ms=timestamp_ms,
+        )
+        if not self.scene_calibration.ready:
+            return KinematicMetrics(
+                valid=False,
+                speed_valid=False,
+                speed_status="suppressed_low_calibration",
+                calibration_confidence=float(self.scene_calibration.confidence),
+                image_point=(int(round(image_point[0])), int(round(image_point[1]))),
+                image_trail=[
+                    (int(round(point[0])), int(round(point[1])))
+                    for _ts, point in self.pending_contact_history.get(track_id, [])
+                ],
+                world_point_m=None,
+                heading_deg=None,
+                speed_kmh=None,
+                gate_id=None,
+                trajectory_reason="low_calibration",
+            )
+        self._refresh_live_gate_span_from_pending_history()
+        metrics = update_track_speed_gates(
             state,
             calibration=self.scene_calibration,
             gates=self.speed_gates,
@@ -1048,6 +1580,93 @@ class OfflinePipeline:
             min_gate_dt_s=self.min_gate_dt_s,
             max_gate_dt_s=self.max_gate_dt_s,
         )
+        if (
+            metrics.speed_valid
+            and metrics.speed_kmh is not None
+            and self.max_valid_speed_kmh is not None
+            and float(metrics.speed_kmh) > self.max_valid_speed_kmh
+        ):
+            clear_track_kinematics_state(state)
+            return KinematicMetrics(
+                valid=metrics.valid,
+                speed_valid=False,
+                speed_status="suppressed_low_reliability",
+                calibration_confidence=metrics.calibration_confidence,
+                image_point=metrics.image_point,
+                image_trail=metrics.image_trail,
+                world_point_m=metrics.world_point_m,
+                heading_deg=metrics.heading_deg,
+                speed_kmh=None,
+                gate_id=None,
+                trajectory_reason=metrics.trajectory_reason,
+            )
+        if not metrics.speed_valid:
+            seed_speed_kmh = self._projected_history_speed_seed_kmh(track_id)
+            if seed_speed_kmh is not None:
+                return KinematicMetrics(
+                    valid=metrics.valid,
+                    speed_valid=True,
+                    speed_status="valid",
+                    calibration_confidence=metrics.calibration_confidence,
+                    image_point=metrics.image_point,
+                    image_trail=metrics.image_trail,
+                    world_point_m=metrics.world_point_m,
+                    heading_deg=metrics.heading_deg,
+                    speed_kmh=seed_speed_kmh,
+                    gate_id=metrics.gate_id,
+                    trajectory_reason=metrics.trajectory_reason,
+                )
+        return metrics
+
+    def _apply_plate_metric_speed(
+        self,
+        *,
+        track_id: str,
+        timestamp_ms: int,
+        plate_bbox: BoundingBox | None,
+        source_frame: np.ndarray,
+        gate_metrics: KinematicMetrics,
+    ) -> KinematicMetrics:
+        """Override the gate speed with the plate-metric speed when available.
+
+        The plate-metric estimator is fed the current YOLO plate box; when it
+        returns a confident speed (or a recent cached one within the reuse TTL)
+        and that speed passes the validity ceiling, it replaces the gate speed
+        and tags ``speed_source='plate_metric'``. Otherwise the gate speed is
+        kept untouched (fail-closed; nothing is invented).
+        """
+        estimator = self.plate_metric_estimator
+        if estimator is None or not estimator.enabled:
+            if gate_metrics.speed_valid and gate_metrics.speed_kmh is not None:
+                gate_metrics.speed_source = "gate"
+            return gate_metrics
+
+        result: PlateMetricSpeedResult | None = None
+        if plate_bbox is not None and source_frame is not None:
+            try:
+                result = estimator.update(track_id, timestamp_ms, plate_bbox, source_frame)
+            except Exception:  # noqa: BLE001 - vision math must never crash the pipeline
+                result = None
+        if result is not None:
+            self._plate_metric_cache[track_id] = (float(timestamp_ms), result)
+        elif self.plate_metric_reuse_ttl_ms > 0.0:
+            cached = self._plate_metric_cache.get(track_id)
+            if cached is not None and (float(timestamp_ms) - cached[0]) <= self.plate_metric_reuse_ttl_ms:
+                result = cached[1]
+
+        if result is not None and self.plate_metric_prefer_over_gate:
+            speed_kmh = float(result.speed_kmh)
+            if self.max_valid_speed_kmh is None or speed_kmh <= self.max_valid_speed_kmh:
+                gate_metrics.speed_kmh = round(speed_kmh, 2)
+                gate_metrics.speed_kmh_max = round(float(result.speed_kmh_max), 2)
+                gate_metrics.speed_valid = True
+                gate_metrics.speed_status = "valid"
+                gate_metrics.speed_source = "plate_metric"
+                return gate_metrics
+
+        if gate_metrics.speed_valid and gate_metrics.speed_kmh is not None:
+            gate_metrics.speed_source = "gate"
+        return gate_metrics
 
     def _phone_search_roi(
         self,
@@ -1567,7 +2186,13 @@ class OfflinePipeline:
                 )
         return annotated
 
-    def process_video(self, input_path: Path) -> tuple[list[EventRecord], list[EvidenceRecord]]:
+    def process_video(
+        self,
+        input_path: Path,
+        *,
+        event_callback: Callable[[EventRecord, EvidenceRecord, dict[str, object]], None] | None = None,
+        collect_annotations: bool = True,
+    ) -> tuple[list[EventRecord], list[EvidenceRecord]]:
         capture = cv2.VideoCapture(str(input_path))
         if not capture.isOpened():
             msg = f"Video acilamadi: {input_path}"
@@ -1600,6 +2225,16 @@ class OfflinePipeline:
         self.trajectory_metrics = []
         self.speed_metrics = []
         self.kinematics_state = {}
+        self.pending_contact_history = {}
+        if self.async_scene_calibration_enabled and not self.scene_calibration.ready:
+            if self._async_scene_bootstrap is None or int(getattr(self._async_scene_bootstrap, "sampled_frames", 0)) > 0:
+                self._async_scene_bootstrap = SceneGeometryBootstrapV2(
+                    calibration_bootstrap_frames=self.async_scene_max_bootstrap_frames,
+                )
+            self._async_scene_worker = None
+            self._async_scene_result = None
+            self._async_scene_attempts = 0
+            self._async_scene_next_bootstrap_frames = self.async_scene_calibration_bootstrap_frames
 
         while True:
             has_frame = capture.grab()
@@ -1617,6 +2252,9 @@ class OfflinePipeline:
             blur_variance = self._blur_variance(low_frame)
             detections = self.vehicle_detector.predict(low_frame)
             selection = self.tracker.update(detections, low_frame.shape)
+            self._poll_async_scene_calibration()
+            calibration_tracks = self._source_tracks_for_scene_calibration(selection, low_frame, source_frame)
+            self._maybe_feed_async_scene_calibration(source_frame, calibration_tracks)
             visible_track_ids = {track.track_id for track in selection.visible_tracks}
             stale_runtime_track_ids = [
                 track_id
@@ -1709,9 +2347,14 @@ class OfflinePipeline:
                             "severity": fatigue_metrics.severity,
                         }
                     )
+                calibration_frame_shape = self.scene_calibration.frame_shape
+                use_low_calibration_coordinates = (
+                    calibration_frame_shape == low_frame.shape[:2]
+                )
+                kinematic_vehicle_bbox = track.bbox if use_low_calibration_coordinates else source_vehicle_bbox
                 kinematic_metrics = self._predict_kinematics(
                     track_id=track_id,
-                    vehicle_bbox=source_vehicle_bbox,
+                    vehicle_bbox=kinematic_vehicle_bbox,
                     timestamp_ms=frame_timestamp_ms,
                 )
                 self.trajectory_metrics.append(
@@ -1736,20 +2379,6 @@ class OfflinePipeline:
                         ),
                         "heading_deg": kinematic_metrics.heading_deg,
                         "image_trail_length": len(kinematic_metrics.image_trail),
-                        "gate_id": kinematic_metrics.gate_id,
-                    }
-                )
-                self.speed_metrics.append(
-                    {
-                        "frame_index": frame_index,
-                        "timestamp_ms": frame_timestamp_ms,
-                        "track_id": track_id,
-                        "valid": kinematic_metrics.speed_valid,
-                        "calibration_confidence": kinematic_metrics.calibration_confidence,
-                        "suppressed_reason": None if kinematic_metrics.speed_valid else kinematic_metrics.speed_status,
-                        "speed_status": kinematic_metrics.speed_status,
-                        "speed_kmh": kinematic_metrics.speed_kmh,
-                        "heading_deg": kinematic_metrics.heading_deg,
                         "gate_id": kinematic_metrics.gate_id,
                     }
                 )
@@ -1795,9 +2424,37 @@ class OfflinePipeline:
                     plate_conf_pre = plate_detection_pre.confidence if plate_detection_pre is not None else None
                     plate_state.last_plate_bbox = plate_bbox_pre
                     plate_state.last_plate_conf = plate_conf_pre
+                    plate_bbox_is_fresh = plate_bbox_pre is not None
                 else:
                     plate_bbox_pre = plate_state.last_plate_bbox
                     plate_conf_pre = plate_state.last_plate_conf
+                    plate_bbox_is_fresh = False
+                # Only feed the plate-metric estimator a plate box detected on THIS
+                # frame; a reused (stale) box at the previous location on the current
+                # frame would corrupt the 3D trajectory and the speed.
+                kinematic_metrics = self._apply_plate_metric_speed(
+                    track_id=track_id,
+                    timestamp_ms=frame_timestamp_ms,
+                    plate_bbox=plate_bbox_pre if plate_bbox_is_fresh else None,
+                    source_frame=source_frame,
+                    gate_metrics=kinematic_metrics,
+                )
+                self.speed_metrics.append(
+                    {
+                        "frame_index": frame_index,
+                        "timestamp_ms": frame_timestamp_ms,
+                        "track_id": track_id,
+                        "valid": kinematic_metrics.speed_valid,
+                        "calibration_confidence": kinematic_metrics.calibration_confidence,
+                        "suppressed_reason": None if kinematic_metrics.speed_valid else kinematic_metrics.speed_status,
+                        "speed_status": kinematic_metrics.speed_status,
+                        "speed_kmh": kinematic_metrics.speed_kmh,
+                        "speed_kmh_max": kinematic_metrics.speed_kmh_max,
+                        "speed_source": kinematic_metrics.speed_source,
+                        "heading_deg": kinematic_metrics.heading_deg,
+                        "gate_id": kinematic_metrics.gate_id,
+                    }
+                )
                 should_run_ocr = plate_bbox_pre is not None and self._should_run_ocr(
                     track_id=track_id,
                     sample_count=sample_count,
@@ -1980,7 +2637,7 @@ class OfflinePipeline:
                 qod_requested_at_ms = None
                 if qod_target is analysis:
                     qod_state = "active"
-                    qod_requested_at_ms = runtime_ts + frame_index
+                    qod_requested_at_ms = frame_timestamp_ms
                     high_frame = source_frame
                     high_vehicle_bbox = source_vehicle_bbox
                     high_driver_roi_bbox = driver_roi_bbox
@@ -2038,7 +2695,7 @@ class OfflinePipeline:
                 event = EventRecord(
                     event_id=str(uuid.uuid4()),
                     video_or_stream_id=input_path.name,
-                    ts_ms=runtime_ts + frame_index,
+                    ts_ms=frame_timestamp_ms,
                     track_id=track.track_id,
                     vehicle_bbox=source_vehicle_bbox if source_vehicle_bbox is not None else track.bbox,
                     plate_bbox=final_plate_bbox,
@@ -2053,31 +2710,44 @@ class OfflinePipeline:
                     model_version=self.model_version,
                 )
                 events.append(event)
-                evidence_records.append(
-                    EvidenceRecord(
-                        event_id=event.event_id,
-                        track_id=track.track_id,
-                        timestamp_ms=event.ts_ms,
-                        frame_hash=event.frame_hash,
-                        model_version=self.model_version,
-                        driver_roi_bbox=driver_roi_bbox,
-                        plate_conf_pre_qod=analysis["plate_conf_pre"],
-                        ocr_text_pre_qod=analysis["ocr_pre"].text,
-                        ocr_conf_pre_qod=analysis["ocr_pre"].confidence,
-                        behavior_label_pre_qod=analysis["behavior_result_pre"].label,
-                        behavior_conf_pre_qod=analysis["behavior_result_pre"].confidence,
-                        supporting_objects_pre_qod=list(analysis["phone_supporting_pre"]) + list(analysis["smoking_supporting_pre"]) + list(analysis["cabin_supporting_pre"]),
-                        qod_trigger_reason=decision.reason,
-                        qod_requested_at_ms=qod_requested_at_ms,
-                        ocr_text_post_qod=ocr_post.text,
-                        ocr_conf_post_qod=ocr_post.confidence,
-                        behavior_label_post_qod=behavior_post.label,
-                        behavior_conf_post_qod=behavior_post.confidence,
-                        supporting_objects_post_qod=phone_supporting_post + smoking_supporting_post + cabin_supporting_post,
-                        derived_labels=derived_labels,
-                        explanation_tags=explanation_tags,
-                    )
+                evidence_record = EvidenceRecord(
+                    event_id=event.event_id,
+                    track_id=track.track_id,
+                    timestamp_ms=event.ts_ms,
+                    frame_hash=event.frame_hash,
+                    model_version=self.model_version,
+                    driver_roi_bbox=driver_roi_bbox,
+                    plate_conf_pre_qod=analysis["plate_conf_pre"],
+                    ocr_text_pre_qod=analysis["ocr_pre"].text,
+                    ocr_conf_pre_qod=analysis["ocr_pre"].confidence,
+                    behavior_label_pre_qod=analysis["behavior_result_pre"].label,
+                    behavior_conf_pre_qod=analysis["behavior_result_pre"].confidence,
+                    supporting_objects_pre_qod=list(analysis["phone_supporting_pre"]) + list(analysis["smoking_supporting_pre"]) + list(analysis["cabin_supporting_pre"]),
+                    qod_trigger_reason=decision.reason,
+                    qod_requested_at_ms=qod_requested_at_ms,
+                    ocr_text_post_qod=ocr_post.text,
+                    ocr_conf_post_qod=ocr_post.confidence,
+                    behavior_label_post_qod=behavior_post.label,
+                    behavior_conf_post_qod=behavior_post.confidence,
+                    supporting_objects_post_qod=phone_supporting_post + smoking_supporting_post + cabin_supporting_post,
+                    derived_labels=derived_labels,
+                    explanation_tags=explanation_tags,
                 )
+                evidence_records.append(evidence_record)
+                if event_callback is not None:
+                    event_callback(
+                        event,
+                        evidence_record,
+                        {
+                            "frame_index": frame_index,
+                            "speed_valid": kinematic_metrics.speed_valid,
+                            "speed_status": kinematic_metrics.speed_status,
+                            "speed_kmh": kinematic_metrics.speed_kmh,
+                            "heading_deg": kinematic_metrics.heading_deg,
+                            "gate_id": kinematic_metrics.gate_id,
+                            "calibration_confidence": kinematic_metrics.calibration_confidence,
+                        },
+                    )
                 frame_events[track.track_id] = event
                 if driver_roi_bbox is not None:
                     driver_roi_by_track[track.track_id] = driver_roi_bbox
@@ -2098,23 +2768,25 @@ class OfflinePipeline:
                     supporting_objects_by_track[track.track_id] = combined_supporting
                 explanation_tags_by_track[track.track_id] = explanation_tags
 
-            self.annotated_frames.append(
-                self._draw_annotation(
-                    source_frame,
-                    visible_tracks=[self._scale_track(track, low_frame, source_frame) for track in selection.visible_tracks],
-                    frame_events=frame_events,
-                    driver_roi_by_track=driver_roi_by_track,
-                    face_anchor_by_track=face_anchor_by_track,
-                    face_anchor_conf_by_track=face_anchor_conf_by_track,
-                    face_orientation_by_track=face_orientation_by_track,
-                    fatigue_by_track=fatigue_by_track,
-                    kinematics_by_track=kinematics_by_track,
-                    plate_conf_by_track=plate_conf_by_track,
-                    supporting_objects_by_track=supporting_objects_by_track,
-                    explanation_tags_by_track=explanation_tags_by_track,
+            if collect_annotations:
+                self.annotated_frames.append(
+                    self._draw_annotation(
+                        source_frame,
+                        visible_tracks=[self._scale_track(track, low_frame, source_frame) for track in selection.visible_tracks],
+                        frame_events=frame_events,
+                        driver_roi_by_track=driver_roi_by_track,
+                        face_anchor_by_track=face_anchor_by_track,
+                        face_anchor_conf_by_track=face_anchor_conf_by_track,
+                        face_orientation_by_track=face_orientation_by_track,
+                        fatigue_by_track=fatigue_by_track,
+                        kinematics_by_track=kinematics_by_track,
+                        plate_conf_by_track=plate_conf_by_track,
+                        supporting_objects_by_track=supporting_objects_by_track,
+                        explanation_tags_by_track=explanation_tags_by_track,
+                    )
                 )
-            )
         capture.release()
+        self._poll_async_scene_calibration()
         return events, evidence_records
 
 
@@ -2129,19 +2801,22 @@ def write_annotated_video(output_path: Path, frames: list[np.ndarray], fps: int 
     writer.release()
 
 
-def run_offline_pipeline(input_path: Path, config_path: Path, output_dir: Path) -> None:
-    load_project_env(Path.cwd())
-    config = load_yaml(config_path)
-    if str(config.get("tracker_backend")) != "bytetrack":
-        msg = f"Canonical tracker backend 'bytetrack' olmali: {config.get('tracker_backend')}"
-        raise ModelArtifactError(msg)
-    if str(config.get("ocr_backend")) != "paddleocr_onnx":
-        msg = f"Canonical OCR backend 'paddleocr_onnx' olmali: {config.get('ocr_backend')}"
-        raise ModelArtifactError(msg)
-    qod_scorer = QodScorer(str(config["qod_config"]))
+def run_offline_pipeline(
+    input_path: Path,
+    config_path: Path,
+    output_dir: Path,
+    *,
+    event_callback: Callable[[EventRecord, EvidenceRecord, dict[str, object]], None] | None = None,
+    collect_annotations: bool = True,
+    write_annotated: bool = True,
+    model_cache: RuntimeModelCache | None = None,
+    calibration_mode: Literal["blocking", "none", "async"] = "blocking",
+) -> None:
+    runtime_cache = model_cache or RuntimeModelCache(project_root=Path.cwd(), config_path=config_path)
+    bundle = runtime_cache.get_bundle(config_path)
+    config = bundle.config
 
     vehicle_config = config["vehicle_detector"]
-    plate_config = config["plate_detector"]
     driver_anchor_config = config["driver_anchor"]
     face_orientation_config = config["face_orientation"]
     fatigue_config = config["fatigue"]
@@ -2155,103 +2830,24 @@ def run_offline_pipeline(input_path: Path, config_path: Path, output_dir: Path) 
     ocr_config = config["ocr_consensus"]
     tracker_config = config["tracker"]
     debug_config = config["debug"]
-
-    plate_model_path = Path(str(plate_config["model_path"]))
-    if not plate_model_path.is_absolute():
-        plate_model_path = Path.cwd() / plate_model_path
-    anchor_model_path = Path(str(driver_anchor_config["model_path"]))
-    if not anchor_model_path.is_absolute():
-        anchor_model_path = Path.cwd() / anchor_model_path
-    fatigue_model_path = Path(str(fatigue_config["model_path"]))
-    if not fatigue_model_path.is_absolute():
-        fatigue_model_path = Path.cwd() / fatigue_model_path
-    ocr_det_model_path = Path(str(ocr_config["det_model_path"]))
-    if not ocr_det_model_path.is_absolute():
-        ocr_det_model_path = Path.cwd() / ocr_det_model_path
-    ocr_rec_model_path = Path(str(ocr_config["rec_model_path"]))
-    if not ocr_rec_model_path.is_absolute():
-        ocr_rec_model_path = Path.cwd() / ocr_rec_model_path
-    ocr_dict_path = Path(str(ocr_config["rec_char_dict_path"]))
-    if not ocr_dict_path.is_absolute():
-        ocr_dict_path = Path.cwd() / ocr_dict_path
-    smoking_model_path = Path(str(smoking_config["model_path"]))
-    if not smoking_model_path.is_absolute():
-        smoking_model_path = Path.cwd() / smoking_model_path
-    if not smoking_model_path.exists():
-        msg = f"Smoking detector modeli bulunamadi: {smoking_model_path}"
-        raise ModelArtifactError(msg)
-    cabin_model_path = Path(str(cabin_object_config["model_path"]))
-    if not cabin_model_path.is_absolute():
-        cabin_model_path = Path.cwd() / cabin_model_path
-    vehicle_detector_model = DetectorModel(
-        model_path=str(vehicle_config["model_path"]),
-        score_threshold=float(vehicle_config["score_threshold"]),
-        class_names=list(vehicle_config["class_names"]),
-        image_size=int(vehicle_config["image_size"]),
-    )
-    scene_calibration = bootstrap_scene_calibration(
-        input_path=input_path,
-        vehicle_detector=vehicle_detector_model,
-        tracker_config=tracker_config,
-        sample_every_n_frames=int(config["pipeline"]["sample_every_n_frames"]),
-        calibration_bootstrap_frames=int(scene_geometry_config["calibration_bootstrap_frames"]),
-        low_quality_width=int(config["pipeline"]["low_quality"]["width"]),
-        low_quality_height=int(config["pipeline"]["low_quality"]["height"]),
-        min_calibration_confidence=float(scene_geometry_config["min_calibration_confidence"]),
-    )
+    if calibration_mode == "blocking":
+        scene_calibration = runtime_cache.get_scene_calibration(input_path, bundle)
+    elif calibration_mode in {"none", "async"}:
+        scene_calibration = _empty_scene_calibration()
+    else:
+        msg = f"Unknown calibration_mode: {calibration_mode}"
+        raise ValueError(msg)
     pipeline = OfflinePipeline(
-        vehicle_detector=vehicle_detector_model,
-        plate_detector=PlateDetectorModel(
-            model_path=plate_model_path,
-            score_threshold=float(plate_config["score_threshold"]),
-            image_size=int(plate_config["image_size"]),
-        ),
-        face_anchor_model=FaceAnchorModel(
-            model_path=anchor_model_path,
-            min_confidence=float(driver_anchor_config["min_confidence"]),
-            image_size=int(driver_anchor_config["image_size"]),
-        ),
-        phone_detector=PhoneDetectorModel(
-            model_path=str(phone_config["model_path"]),
-            score_threshold=float(phone_config["score_threshold"]),
-            image_size=int(phone_config["image_size"]),
-            class_name=str(phone_config["class_name"]),
-        ),
-        smoking_detector=LocalSmokingDetectorModel(
-            model_path=smoking_model_path,
-            score_threshold=float(smoking_config["score_threshold"]),
-            image_size=int(smoking_config["image_size"]),
-        ),
-        cabin_object_detector=YoloWorldCabinObjectModel(
-            model_path=cabin_model_path,
-            prompts=[str(item) for item in cabin_object_config["prompts"]],
-            score_threshold=float(cabin_object_config["score_threshold"]),
-            image_size=int(cabin_object_config["image_size"]),
-        ),
-        face_orientation_model=SixDRepNetFaceOrientationModel(
-            face_expand_ratio=float(face_orientation_config["face_expand_ratio"]),
-        ),
-        fatigue_model=MediaPipeFaceFatigueModel(
-            model_path=fatigue_model_path,
-            face_expand_ratio=float(fatigue_config["face_expand_ratio"]),
-            min_face_detection_confidence=float(fatigue_config["min_face_detection_confidence"]),
-            min_face_presence_confidence=float(fatigue_config["min_face_presence_confidence"]),
-            min_tracking_confidence=float(fatigue_config["min_tracking_confidence"]),
-        ),
-        ocr_model=PaddleOCROnnxModel(
-            allowlist=str(ocr_config["allowlist"]),
-            min_text_length=int(ocr_config["min_text_length"]),
-            max_text_length=int(ocr_config["max_text_length"]),
-            min_confidence=float(ocr_config["min_confidence"]),
-            bbox_expand_ratio=float(ocr_config["bbox_expand_ratio"]),
-            clahe_clip_limit=float(ocr_config["clahe_clip_limit"]),
-            bilateral_diameter=int(ocr_config["bilateral_diameter"]),
-            upscale_factor=float(ocr_config["upscale_factor"]),
-            det_model_path=ocr_det_model_path,
-            rec_model_path=ocr_rec_model_path,
-            rec_char_dict_path=ocr_dict_path,
-        ),
-        qod_scorer=qod_scorer,
+        vehicle_detector=bundle.vehicle_detector,
+        plate_detector=bundle.plate_detector,
+        face_anchor_model=bundle.face_anchor_model,
+        phone_detector=bundle.phone_detector,
+        smoking_detector=bundle.smoking_detector,
+        cabin_object_detector=bundle.cabin_object_detector,
+        face_orientation_model=bundle.face_orientation_model,
+        fatigue_model=bundle.fatigue_model,
+        ocr_model=bundle.ocr_model,
+        qod_scorer=bundle.qod_scorer,
         model_version=str(config["version"]),
         scene_calibration=scene_calibration,
         sample_every_n_frames=int(config["pipeline"]["sample_every_n_frames"]),
@@ -2349,6 +2945,7 @@ def run_offline_pipeline(input_path: Path, config_path: Path, output_dir: Path) 
         fatigue_red_perclos_threshold=float(fatigue_config["red_perclos_threshold"]),
         fatigue_yellow_closure_ms=int(fatigue_config["yellow_closure_ms"]),
         fatigue_red_closure_ms=int(fatigue_config["red_closure_ms"]),
+        fatigue_timestamp_offset_ms=int(time.monotonic() * 1000.0),
         trajectory_history_frames=int(kinematics_config["trajectory_history_frames"]),
         speed_window_frames=int(kinematics_config["speed_window_frames"]),
         contact_point_window_frames=int(kinematics_config.get("contact_point_window_frames", 3)),
@@ -2357,20 +2954,42 @@ def run_offline_pipeline(input_path: Path, config_path: Path, output_dir: Path) 
         reverse_longitudinal_tolerance_m=float(kinematics_config.get("reverse_longitudinal_tolerance_m", 0.15)),
         min_gate_dt_s=float(kinematics_config.get("min_gate_dt_s", 0.20)),
         max_gate_dt_s=float(kinematics_config.get("max_gate_dt_s", 5.0)),
+        max_valid_speed_kmh=(
+            None
+            if kinematics_config.get("max_valid_speed_kmh") is None
+            else float(kinematics_config["max_valid_speed_kmh"])
+        ),
         dangerous_driving_speed_threshold_kmh=float(
             config.get("derived_label_rules", {}).get("dangerous_driving_speed_threshold_kmh", 12.0)
         ),
+        plate_metric_config=kinematics_config.get("plate_metric"),
+        enable_async_scene_calibration=calibration_mode == "async",
+        async_scene_calibration_bootstrap_frames=int(
+            scene_geometry_config.get(
+                "live_calibration_bootstrap_frames",
+                scene_geometry_config["calibration_bootstrap_frames"],
+            )
+        ),
+        async_scene_max_calibration_bootstrap_frames=int(scene_geometry_config["calibration_bootstrap_frames"]),
+        async_scene_min_calibration_confidence=float(
+            scene_geometry_config.get("live_min_calibration_confidence", scene_geometry_config["min_calibration_confidence"])
+        ),
+        async_scene_max_attempts=int(scene_geometry_config.get("live_max_calibration_attempts", 4)),
         speed_ema_alpha=float(kinematics_config["speed_ema_alpha"]),
         max_longitudinal_accel_mps2=float(kinematics_config["max_longitudinal_accel_mps2"]),
         max_lateral_accel_mps2=float(kinematics_config["max_lateral_accel_mps2"]),
         ocr_consensus_window_frames=int(ocr_config["window_frames"]),
     )
-    events, evidence_records = pipeline.process_video(input_path)
+    events, evidence_records = pipeline.process_video(
+        input_path,
+        event_callback=event_callback,
+        collect_annotations=collect_annotations,
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     write_jsonl(output_dir / "events.jsonl", events)
     write_jsonl(output_dir / "evidence.jsonl", evidence_records)
     with (output_dir / "scene_geometry.json").open("w", encoding="utf-8") as handle:
-        json.dump(scene_calibration.to_dict(), handle, ensure_ascii=False, indent=2)
+        json.dump(pipeline.scene_calibration.to_dict(), handle, ensure_ascii=False, indent=2)
     with (output_dir / "fatigue_metrics.jsonl").open("w", encoding="utf-8") as handle:
         for row in pipeline.fatigue_metrics:
             handle.write(f"{json.dumps(row, ensure_ascii=False)}\n")
@@ -2380,4 +2999,26 @@ def run_offline_pipeline(input_path: Path, config_path: Path, output_dir: Path) 
     with (output_dir / "speed_metrics.jsonl").open("w", encoding="utf-8") as handle:
         for row in pipeline.speed_metrics:
             handle.write(f"{json.dumps(row, ensure_ascii=False)}\n")
-    write_annotated_video(output_dir / "annotated.mp4", pipeline.annotated_frames)
+    if write_annotated:
+        write_annotated_video(output_dir / "annotated.mp4", pipeline.annotated_frames)
+
+
+def run_live_replay_pipeline(
+    input_path: Path,
+    config_path: Path,
+    output_dir: Path,
+    *,
+    event_callback: Callable[[EventRecord, EvidenceRecord, dict[str, object]], None] | None = None,
+    model_cache: RuntimeModelCache | None = None,
+    calibration_mode: Literal["async", "none", "blocking"] = "async",
+) -> None:
+    run_offline_pipeline(
+        input_path=input_path,
+        config_path=config_path,
+        output_dir=output_dir,
+        event_callback=event_callback,
+        collect_annotations=False,
+        write_annotated=False,
+        model_cache=model_cache,
+        calibration_mode=calibration_mode,
+    )

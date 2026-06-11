@@ -427,7 +427,7 @@ class SceneGeometryBootstrapV2:
             self.background_gray = np.maximum(self.background_gray, candidate)
         self.sampled_frames += 1
 
-    def finalize(self, *, min_calibration_confidence: float) -> SceneCalibrationV2:
+    def finalize(self, *, min_calibration_confidence: float, use_globustvp: bool = True) -> SceneCalibrationV2:
         if self.frame_shape is None or self.background_gray is None:
             return SceneCalibrationV2(
                 ready=False,
@@ -448,8 +448,11 @@ class SceneGeometryBootstrapV2:
                 stripe_count=0,
                 frame_shape=self.frame_shape,
             )
-        ok, vp_candidates, vp_reason = _estimate_vanishing_points(self.background_gray)
-        if not ok or not vp_candidates:
+        if use_globustvp:
+            ok, vp_candidates, vp_reason = _estimate_vanishing_points(self.background_gray)
+        else:
+            ok, vp_candidates, vp_reason = True, [], "skipped_for_live_fast_calibration"
+        if use_globustvp and (not ok or not vp_candidates):
             return SceneCalibrationV2(
                 ready=False,
                 confidence=0.0,
@@ -519,7 +522,10 @@ class SceneGeometryBootstrapV2:
             )
         motion_axis = base_motion_axis
         motion_residual = float(np.median([_line_distance(point, motion_axis) for point in self.track_points]))
-        vp_line_distance_px = float(min(np.linalg.norm(np.asarray(candidate) - np.asarray(selected_vp)) for candidate in vp_candidates))
+        if vp_candidates:
+            vp_line_distance_px = float(min(np.linalg.norm(np.asarray(candidate) - np.asarray(selected_vp)) for candidate in vp_candidates))
+        else:
+            vp_line_distance_px = float(max(120.0, float(self.frame_shape[0]) * 0.12) * 0.5)
         scale_tuple = _estimate_projection_scale(selected_vp, motion_axis, stripe_centers)
         projection_scale, base_delta, vanishing_t = scale_tuple
         if projection_scale is None or base_delta is None or vanishing_t is None:
