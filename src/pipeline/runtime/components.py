@@ -397,7 +397,7 @@ class YoloWorldCabinObjectModel:
 
 
 class SixDRepNetFaceOrientationModel:
-    def __init__(self, *, face_expand_ratio: float = 0.35) -> None:
+    def __init__(self, *, face_expand_ratio: float = 0.35, model_path: str | Path | None = None) -> None:
         try:
             import importlib.util
             import sys
@@ -416,7 +416,13 @@ class SixDRepNetFaceOrientationModel:
         self.device_name = device_name
         self.face_expand_ratio = face_expand_ratio
         gpu_id = 0 if device_name.startswith("cuda") else -1
-        self.model = SixDRepNet(gpu_id=gpu_id)
+        # A bundled local weight avoids the package's first-run download
+        # (offline judge environments); with no local file the package falls
+        # back to its own download path.
+        dict_path = ""
+        if model_path is not None and Path(model_path).exists():
+            dict_path = str(model_path)
+        self.model = SixDRepNet(gpu_id=gpu_id, dict_path=dict_path)
 
     def _expanded_face_bbox(
         self,

@@ -306,6 +306,11 @@ def _build_runtime_model_bundle(config: dict[str, Any], project_root: Path, sign
         ),
         face_orientation_model=SixDRepNetFaceOrientationModel(
             face_expand_ratio=float(face_orientation_config["face_expand_ratio"]),
+            model_path=(
+                _resolve_runtime_path(project_root, face_orientation_config["model_path"])
+                if face_orientation_config.get("model_path")
+                else None
+            ),
         ),
         fatigue_model=MediaPipeFaceFatigueModel(
             model_path=fatigue_model_path,

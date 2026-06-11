@@ -71,6 +71,7 @@
   },
   "face_orientation": {
     "model_family": "sixdrepnet",
+    "model_path": "artifacts/models/face_orientation/6DRepNet_300W_LP_AFLW2000.pth",
     "interval_seconds": 0.5,
     "yaw_front_threshold_deg": 30.0,
     "yaw_center_bias_deg": 0.0,
