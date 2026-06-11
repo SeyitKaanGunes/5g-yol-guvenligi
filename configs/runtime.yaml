@@ -94,6 +94,9 @@
   },
   "scene_geometry": {
     "calibration_bootstrap_frames": 60,
+    "live_calibration_bootstrap_frames": 8,
+    "live_min_calibration_confidence": 0.75,
+    "live_max_calibration_attempts": 4,
     "min_calibration_confidence": 0.55
   },
   "road_geometry_model": {
@@ -126,9 +129,26 @@
     "reverse_longitudinal_tolerance_m": 0.15,
     "min_gate_dt_s": 0.20,
     "max_gate_dt_s": 5.0,
+    "max_valid_speed_kmh": 30.0,
     "speed_ema_alpha": 0.35,
     "max_longitudinal_accel_mps2": 4.5,
-    "max_lateral_accel_mps2": 2.5
+    "max_lateral_accel_mps2": 2.5,
+    "plate_metric": {
+      "enabled": true,
+      "focal_px": 3263.32,
+      "focal_calibration_frame_width_px": 3840,
+      "plate_width_m": 0.520,
+      "min_plate_width_px": 28.0,
+      "window_s": 0.6,
+      "min_observations": 8,
+      "min_windows": 3,
+      "history_seconds": 2.5,
+      "require_gradient_refine": true,
+      "prefer_over_gate": true,
+      "reuse_ttl_ms": 800.0,
+      "max_speed_kmh": 200.0,
+      "_note": "focal_px is camera+resolution specific (measured at focal_calibration_frame_width_px from orthogonal vanishing points). Re-calibrate per camera; set enabled=false or supply the new focal for a different camera."
+    }
   },
   "derived_label_rules": {
     "dangerous_driving_speed_threshold_kmh": 12.0

@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 from pipeline.runtime.components import BehaviorResult, FaceAnchorResult, FaceFatigueResult, FaceOrientationResult, ObjectDetectionResult, OCRResult
-from pipeline.runtime.offline_runner import OfflinePipeline, run_offline_pipeline, write_annotated_video
+import pipeline.runtime.offline_runner as offline_runner
+from pipeline.runtime.offline_runner import OfflinePipeline, RuntimeModelCache, run_live_replay_pipeline, run_offline_pipeline, write_annotated_video
 from pipeline.runtime.qod import QodScorer
-from pipeline.runtime.speed_gates import SpeedGateMetrics
+from pipeline.runtime.speed_gates import SpeedGate, SpeedGateMetrics
 from pipeline.runtime.tracker import Track
 from pipeline.schemas import BoundingBox
 
@@ -924,6 +926,56 @@ def test_offline_pipeline_promotes_supporting_cadence_after_qod(tmp_path: Path) 
     assert promoted_orientation_model.calls > baseline_orientation_model.calls
 
 
+def test_pipeline_suppresses_speed_above_configured_sanity_limit(monkeypatch) -> None:
+    def fake_speed_update(*_args, **_kwargs) -> SpeedGateMetrics:  # noqa: ANN002, ANN003
+        return SpeedGateMetrics(
+            valid=True,
+            speed_valid=True,
+            speed_status="valid",
+            calibration_confidence=0.85,
+            image_point=(10, 20),
+            image_trail=[(10, 20)],
+            world_point_m=(0.0, 5.0),
+            heading_deg=0.0,
+            speed_kmh=42.0,
+            gate_id=2,
+            trajectory_reason=None,
+        )
+
+    monkeypatch.setattr(offline_runner, "update_track_speed_gates", fake_speed_update)
+    pipeline = _build_pipeline(
+        scene_calibration=offline_runner.SceneCalibration(
+            ready=True,
+            confidence=0.85,
+            reason="ok",
+            sampled_frames=8,
+            track_point_count=8,
+            stripe_count=3,
+            track_longitudinal_min_m=0.0,
+            track_longitudinal_max_m=9.0,
+        ),
+        max_valid_speed_kmh=30.0,
+    )
+    pipeline.speed_gates = [
+        SpeedGate(gate_id=0, longitudinal_m=0.0, image_point=(0.0, 0.0)),
+        SpeedGate(gate_id=1, longitudinal_m=3.0, image_point=(0.0, 3.0)),
+        SpeedGate(gate_id=2, longitudinal_m=6.0, image_point=(0.0, 6.0)),
+    ]
+
+    metrics = pipeline._predict_kinematics(
+        track_id="1",
+        vehicle_bbox=BoundingBox(x_min=0, y_min=0, x_max=20, y_max=20),
+        timestamp_ms=1000,
+    )
+
+    assert metrics.valid is True
+    assert metrics.speed_valid is False
+    assert metrics.speed_status == "suppressed_low_reliability"
+    assert metrics.speed_kmh is None
+    assert metrics.gate_id is None
+    assert pipeline.kinematics_state["1"].smoothed_speed_kmh is None
+
+
 
 
 def test_run_offline_pipeline_writes_outputs(tmp_path: Path) -> None:
@@ -938,6 +990,361 @@ def test_run_offline_pipeline_writes_outputs(tmp_path: Path) -> None:
     assert (output_dir / "scene_geometry.json").exists()
     assert (output_dir / "trajectory_metrics.jsonl").exists()
     assert (output_dir / "speed_metrics.jsonl").exists()
+
+
+def test_runtime_model_cache_reuses_heavy_models_and_scene_calibration(monkeypatch, tmp_path: Path) -> None:
+    calls = Counter()
+    pipelines: list[object] = []
+
+    class FakeCalibration:
+        def to_dict(self) -> dict[str, object]:
+            return {"ready": True, "confidence": 0.9, "reason": "test"}
+
+    class FakeQodScorer:
+        def __init__(self, _config_path: str) -> None:
+            calls["QodScorer"] += 1
+
+    class FakeModel:
+        def __init__(self, *args, **kwargs) -> None:  # noqa: ANN002, ANN003
+            calls[type(self).__name__] += 1
+
+    class FakePipeline:
+        def __init__(self, **kwargs) -> None:  # noqa: ANN003
+            self.kwargs = kwargs
+            self.scene_calibration = kwargs["scene_calibration"]
+            self.fatigue_metrics = []
+            self.trajectory_metrics = []
+            self.speed_metrics = []
+            self.annotated_frames = []
+            pipelines.append(self)
+
+        def process_video(self, *_args, **_kwargs):  # noqa: ANN002, ANN003
+            return [], []
+
+    def fake_config(_path: Path) -> dict[str, object]:
+        model_path = tmp_path / "model.pt"
+        model_path.write_bytes(b"model")
+        return {
+            "version": "test",
+            "tracker_backend": "bytetrack",
+            "ocr_backend": "paddleocr_onnx",
+            "qod_config": "qod.yaml",
+            "pipeline": {
+                "sample_every_n_frames": 4,
+                "max_analyzed_tracks_per_frame": 1,
+                "ocr_stride": 1,
+                "low_quality": {"width": 320, "height": 180},
+                "high_quality": {"width": 640, "height": 360},
+            },
+            "vehicle_detector": {"model_path": str(model_path), "score_threshold": 0.1, "class_names": ["car"], "image_size": 320},
+            "plate_detector": {"model_path": str(model_path), "score_threshold": 0.1, "image_size": 320},
+            "driver_anchor": {
+                "model_path": str(model_path),
+                "min_confidence": 0.1,
+                "image_size": 320,
+                "hold_frames": 1,
+                "min_vehicle_visible_ratio": 0.0,
+                "face_search_top_offset_ratio": 0.0,
+                "face_search_height_ratio": 0.5,
+                "face_search_side_margin_ratio": 0.0,
+                "min_face_area_ratio": 0.0,
+                "max_face_center_y_ratio": 1.0,
+                "exit_edge_margin_ratio": 0.0,
+                "exit_previous_iou_min": 0.0,
+                "min_single_face_right_ratio": 0.0,
+                "previous_face_keep_iou_min": 0.0,
+                "max_face_jump_x_ratio": 1.0,
+                "max_face_jump_y_ratio": 1.0,
+                "selection_weights": {"right_bias": 0.0, "previous_iou": 0.0, "face_size": 0.0, "upper_position": 0.0},
+                "action_zone": {"width_multiplier": 1.0, "height_multiplier": 1.0, "vertical_shift": 0.0},
+            },
+            "face_orientation": {"face_expand_ratio": 0.2, "yaw_front_threshold_deg": 30.0},
+            "fatigue": {
+                "model_path": str(model_path),
+                "face_expand_ratio": 0.2,
+                "min_face_detection_confidence": 0.1,
+                "min_face_presence_confidence": 0.1,
+                "min_tracking_confidence": 0.1,
+                "eye_closed_threshold": 0.5,
+                "perclos_window_seconds": 1.0,
+                "yellow_perclos_threshold": 0.3,
+                "red_perclos_threshold": 0.5,
+                "yellow_closure_ms": 600,
+                "red_closure_ms": 800,
+            },
+            "scene_geometry": {"calibration_bootstrap_frames": 2, "min_calibration_confidence": 0.1},
+            "kinematics": {
+                "trajectory_history_frames": 3,
+                "speed_window_frames": 3,
+                "contact_point_window_frames": 3,
+                "speed_gate_stride_intervals": 3,
+                "required_adjacent_intervals": 2,
+                "reverse_longitudinal_tolerance_m": 0.15,
+                "min_gate_dt_s": 0.2,
+                "max_gate_dt_s": 5.0,
+                "speed_ema_alpha": 0.35,
+                "max_longitudinal_accel_mps2": 4.5,
+                "max_lateral_accel_mps2": 2.5,
+            },
+            "supporting_schedule": {
+                "face_orientation_interval_frames": 6,
+                "face_orientation_promotion_interval_frames": 2,
+                "fatigue_interval_frames": 3,
+                "fatigue_promotion_interval_frames": 1,
+                "cabin_interval_frames": 8,
+                "cabin_promotion_interval_frames": 4,
+                "support_promotion_seconds": 1.5,
+                "new_track_boost_seconds": 1.0,
+                "cabin_cache_ttl_seconds": 2.0,
+            },
+            "plate_schedule": {
+                "lock_window_frames": 4,
+                "lock_min_same_text_count": 3,
+                "lock_min_avg_confidence": 0.85,
+                "lock_min_bbox_iou": 0.6,
+                "unlock_min_confidence": 0.7,
+                "locked_plate_interval_frames": 2,
+                "locked_ocr_interval_frames": 4,
+            },
+            "phone_detector": {"model_path": str(model_path), "score_threshold": 0.1, "image_size": 320, "class_name": "cell phone", "required_hits": 1, "window_frames": 1},
+            "smoking_detector": {"model_path": str(model_path), "score_threshold": 0.1, "image_size": 320, "required_hits": 1, "window_frames": 1, "roi_hold_frames": 0},
+            "cabin_object_detector": {"model_path": str(model_path), "prompts": ["toy"], "score_threshold": 0.1, "image_size": 320, "exclusion_iou_threshold": 0.1},
+            "ocr_consensus": {
+                "allowlist": "",
+                "min_text_length": 1,
+                "max_text_length": 12,
+                "min_confidence": 0.1,
+                "bbox_expand_ratio": 0.1,
+                "clahe_clip_limit": 2.0,
+                "bilateral_diameter": 3,
+                "upscale_factor": 1.0,
+                "det_model_path": str(model_path),
+                "rec_model_path": str(model_path),
+                "rec_char_dict_path": str(model_path),
+                "window_frames": 3,
+            },
+            "tracker": {
+                "track_high_thresh": 0.5,
+                "track_low_thresh": 0.1,
+                "new_track_thresh": 0.6,
+                "match_thresh": 0.8,
+                "track_buffer": 30,
+                "max_candidates_per_frame": 1,
+                "min_vehicle_area_ratio": 0.0,
+                "motion_window_frames": 3,
+                "activation_displacement_px": 1.0,
+                "activation_velocity_px": 1.0,
+                "stationary_displacement_px": 1.0,
+                "warmup_hits": 1,
+                "lost_ttl_frames": 3,
+                "active_hold_stationary_frames": 3,
+                "weights": {"motion": 1.0},
+            },
+            "debug": {"enabled": False, "overlay": {"draw_driver_roi": False, "draw_inset": False}},
+            "derived_label_rules": {"dangerous_driving_speed_threshold_kmh": 12.0},
+        }
+
+    monkeypatch.setattr(offline_runner, "load_project_env", lambda _root: None)
+    monkeypatch.setattr(offline_runner, "load_yaml", fake_config)
+    monkeypatch.setattr(offline_runner, "QodScorer", FakeQodScorer)
+    monkeypatch.setattr(offline_runner, "DetectorModel", type("DetectorModel", (FakeModel,), {}))
+    monkeypatch.setattr(offline_runner, "PlateDetectorModel", type("PlateDetectorModel", (FakeModel,), {}))
+    monkeypatch.setattr(offline_runner, "FaceAnchorModel", type("FaceAnchorModel", (FakeModel,), {}))
+    monkeypatch.setattr(offline_runner, "PhoneDetectorModel", type("PhoneDetectorModel", (FakeModel,), {}))
+    monkeypatch.setattr(offline_runner, "LocalSmokingDetectorModel", type("LocalSmokingDetectorModel", (FakeModel,), {}))
+    monkeypatch.setattr(offline_runner, "YoloWorldCabinObjectModel", type("YoloWorldCabinObjectModel", (FakeModel,), {}))
+    monkeypatch.setattr(offline_runner, "SixDRepNetFaceOrientationModel", type("SixDRepNetFaceOrientationModel", (FakeModel,), {}))
+    monkeypatch.setattr(offline_runner, "MediaPipeFaceFatigueModel", type("MediaPipeFaceFatigueModel", (FakeModel,), {}))
+    monkeypatch.setattr(offline_runner, "PaddleOCROnnxModel", type("PaddleOCROnnxModel", (FakeModel,), {}))
+    monkeypatch.setattr(offline_runner, "bootstrap_scene_calibration", lambda **_kwargs: calls.update({"bootstrap": 1}) or FakeCalibration())
+    monkeypatch.setattr(offline_runner, "OfflinePipeline", FakePipeline)
+
+    video_path = tmp_path / "video.mp4"
+    video_path.write_bytes(b"video")
+    cache = RuntimeModelCache(project_root=tmp_path, config_path=Path("runtime.yaml"))
+
+    run_offline_pipeline(video_path, Path("runtime.yaml"), tmp_path / "out1", model_cache=cache, write_annotated=False)
+    run_offline_pipeline(video_path, Path("runtime.yaml"), tmp_path / "out2", model_cache=cache, write_annotated=False)
+
+    assert calls["DetectorModel"] == 1
+    assert calls["PlateDetectorModel"] == 1
+    assert calls["PaddleOCROnnxModel"] == 1
+    assert calls["MediaPipeFaceFatigueModel"] == 1
+    assert calls["bootstrap"] == 1
+    assert len(pipelines) == 2
+    assert pipelines[0] is not pipelines[1]
+    assert pipelines[0].kwargs["vehicle_detector"] is pipelines[1].kwargs["vehicle_detector"]
+    assert pipelines[0].kwargs["scene_calibration"] is pipelines[1].kwargs["scene_calibration"]
+
+
+def test_live_replay_does_not_block_on_scene_calibration(monkeypatch, tmp_path: Path) -> None:
+    calls = Counter()
+    pipelines: list[object] = []
+
+    class FakeQodScorer:
+        def __init__(self, _config_path: str) -> None:
+            pass
+
+    class FakeModel:
+        def __init__(self, *args, **kwargs) -> None:  # noqa: ANN002, ANN003
+            pass
+
+    class FakePipeline:
+        def __init__(self, **kwargs) -> None:  # noqa: ANN003
+            self.kwargs = kwargs
+            self.scene_calibration = kwargs["scene_calibration"]
+            self.fatigue_metrics = []
+            self.trajectory_metrics = []
+            self.speed_metrics = []
+            self.annotated_frames = []
+            pipelines.append(self)
+
+        def process_video(self, *_args, **_kwargs):  # noqa: ANN002, ANN003
+            return [], []
+
+    base_test = test_runtime_model_cache_reuses_heavy_models_and_scene_calibration
+    # Reuse the rich fake config from the blocking cache test by patching the same
+    # constructors through a tiny local setup.
+    model_path = tmp_path / "model.pt"
+    model_path.write_bytes(b"model")
+
+    def fake_config(_path: Path) -> dict[str, object]:
+        config_path = Path("configs/runtime.yaml")
+        config = offline_runner.load_yaml.__wrapped__(config_path) if hasattr(offline_runner.load_yaml, "__wrapped__") else None
+        if config is not None:
+            return config
+        return {
+            "version": "test",
+            "tracker_backend": "bytetrack",
+            "ocr_backend": "paddleocr_onnx",
+            "qod_config": "qod.yaml",
+            "pipeline": {"sample_every_n_frames": 4, "max_analyzed_tracks_per_frame": 1, "ocr_stride": 1, "low_quality": {"width": 320, "height": 180}, "high_quality": {"width": 640, "height": 360}},
+            "vehicle_detector": {"model_path": str(model_path), "score_threshold": 0.1, "class_names": ["car"], "image_size": 320},
+            "plate_detector": {"model_path": str(model_path), "score_threshold": 0.1, "image_size": 320},
+            "driver_anchor": {"model_path": str(model_path), "min_confidence": 0.1, "image_size": 320, "hold_frames": 1, "min_vehicle_visible_ratio": 0.0, "face_search_top_offset_ratio": 0.0, "face_search_height_ratio": 0.5, "face_search_side_margin_ratio": 0.0, "min_face_area_ratio": 0.0, "max_face_center_y_ratio": 1.0, "exit_edge_margin_ratio": 0.0, "exit_previous_iou_min": 0.0, "min_single_face_right_ratio": 0.0, "previous_face_keep_iou_min": 0.0, "max_face_jump_x_ratio": 1.0, "max_face_jump_y_ratio": 1.0, "selection_weights": {"right_bias": 0.0, "previous_iou": 0.0, "face_size": 0.0, "upper_position": 0.0}, "action_zone": {"width_multiplier": 1.0, "height_multiplier": 1.0, "vertical_shift": 0.0}},
+            "face_orientation": {"face_expand_ratio": 0.2, "yaw_front_threshold_deg": 30.0},
+            "fatigue": {"model_path": str(model_path), "face_expand_ratio": 0.2, "min_face_detection_confidence": 0.1, "min_face_presence_confidence": 0.1, "min_tracking_confidence": 0.1, "eye_closed_threshold": 0.5, "perclos_window_seconds": 1.0, "yellow_perclos_threshold": 0.3, "red_perclos_threshold": 0.5, "yellow_closure_ms": 600, "red_closure_ms": 800},
+            "scene_geometry": {"calibration_bootstrap_frames": 2, "min_calibration_confidence": 0.1},
+            "kinematics": {"trajectory_history_frames": 3, "speed_window_frames": 3, "contact_point_window_frames": 3, "speed_gate_stride_intervals": 3, "required_adjacent_intervals": 2, "reverse_longitudinal_tolerance_m": 0.15, "min_gate_dt_s": 0.2, "max_gate_dt_s": 5.0, "speed_ema_alpha": 0.35, "max_longitudinal_accel_mps2": 4.5, "max_lateral_accel_mps2": 2.5},
+            "supporting_schedule": {"face_orientation_interval_frames": 6, "face_orientation_promotion_interval_frames": 2, "fatigue_interval_frames": 3, "fatigue_promotion_interval_frames": 1, "cabin_interval_frames": 8, "cabin_promotion_interval_frames": 4, "support_promotion_seconds": 1.5, "new_track_boost_seconds": 1.0, "cabin_cache_ttl_seconds": 2.0},
+            "plate_schedule": {"lock_window_frames": 4, "lock_min_same_text_count": 3, "lock_min_avg_confidence": 0.85, "lock_min_bbox_iou": 0.6, "unlock_min_confidence": 0.7, "locked_plate_interval_frames": 2, "locked_ocr_interval_frames": 4},
+            "phone_detector": {"model_path": str(model_path), "score_threshold": 0.1, "image_size": 320, "class_name": "cell phone", "required_hits": 1, "window_frames": 1},
+            "smoking_detector": {"model_path": str(model_path), "score_threshold": 0.1, "image_size": 320, "required_hits": 1, "window_frames": 1, "roi_hold_frames": 0},
+            "cabin_object_detector": {"model_path": str(model_path), "prompts": ["toy"], "score_threshold": 0.1, "image_size": 320, "exclusion_iou_threshold": 0.1},
+            "ocr_consensus": {"allowlist": "", "min_text_length": 1, "max_text_length": 12, "min_confidence": 0.1, "bbox_expand_ratio": 0.1, "clahe_clip_limit": 2.0, "bilateral_diameter": 3, "upscale_factor": 1.0, "det_model_path": str(model_path), "rec_model_path": str(model_path), "rec_char_dict_path": str(model_path), "window_frames": 3},
+            "tracker": {"track_high_thresh": 0.5, "track_low_thresh": 0.1, "new_track_thresh": 0.6, "match_thresh": 0.8, "track_buffer": 30, "max_candidates_per_frame": 1, "min_vehicle_area_ratio": 0.0, "motion_window_frames": 3, "activation_displacement_px": 1.0, "activation_velocity_px": 1.0, "stationary_displacement_px": 1.0, "warmup_hits": 1, "lost_ttl_frames": 3, "active_hold_stationary_frames": 3, "weights": {"motion": 1.0}},
+            "debug": {"enabled": False, "overlay": {"draw_driver_roi": False, "draw_inset": False}},
+            "derived_label_rules": {"dangerous_driving_speed_threshold_kmh": 12.0},
+        }
+
+    monkeypatch.setattr(offline_runner, "load_project_env", lambda _root: None)
+    monkeypatch.setattr(offline_runner, "load_yaml", fake_config)
+    monkeypatch.setattr(offline_runner, "QodScorer", FakeQodScorer)
+    for name in ["DetectorModel", "PlateDetectorModel", "FaceAnchorModel", "PhoneDetectorModel", "LocalSmokingDetectorModel", "YoloWorldCabinObjectModel", "SixDRepNetFaceOrientationModel", "MediaPipeFaceFatigueModel", "PaddleOCROnnxModel"]:
+        monkeypatch.setattr(offline_runner, name, type(name, (FakeModel,), {}))
+    monkeypatch.setattr(offline_runner, "bootstrap_scene_calibration", lambda **_kwargs: calls.update({"bootstrap": 1}))
+    monkeypatch.setattr(offline_runner, "OfflinePipeline", FakePipeline)
+
+    video_path = tmp_path / "video.mp4"
+    video_path.write_bytes(b"video")
+    run_live_replay_pipeline(video_path, Path("runtime.yaml"), tmp_path / "live-out", model_cache=RuntimeModelCache(project_root=tmp_path, config_path=Path("runtime.yaml")))
+
+    assert calls["bootstrap"] == 0
+    assert pipelines
+    assert pipelines[0].kwargs["scene_calibration"].ready is False
+    assert pipelines[0].kwargs["scene_calibration"].reason == "calibration_warming_up"
+    assert pipelines[0].kwargs["enable_async_scene_calibration"] is True
+
+
+def test_live_async_scene_calibration_installs_without_blocking_hot_path(monkeypatch, tmp_path: Path) -> None:
+    class FakeLiveCalibration:
+        ready = True
+        confidence = 0.92
+        reason = "ok"
+        sampled_frames = 2
+        track_point_count = 2
+        stripe_count = 2
+        track_lateral_min_m = None
+        track_lateral_max_m = None
+        track_longitudinal_min_m = 0.0
+        track_longitudinal_max_m = 9.0
+        stripe_direction = None
+        frame_shape = (360, 640)
+
+        def to_dict(self) -> dict[str, object]:
+            return {"ready": self.ready, "confidence": self.confidence, "reason": self.reason}
+
+        def project_ground_point(self, image_point: tuple[float, float]) -> tuple[float, float]:
+            return (0.0, float(image_point[1]) / 10.0)
+
+    class FakeLiveBootstrap:
+        instances: list["FakeLiveBootstrap"] = []
+
+        def __init__(self, *, calibration_bootstrap_frames: int, vehicle_mask_expand_px: int = 40) -> None:
+            self.calibration_bootstrap_frames = calibration_bootstrap_frames
+            self.vehicle_mask_expand_px = vehicle_mask_expand_px
+            self.sampled_frames = 0
+            FakeLiveBootstrap.instances.append(self)
+
+        def add_sample(self, _frame, visible_tracks) -> None:  # noqa: ANN001
+            assert visible_tracks
+            self.sampled_frames += 1
+
+        def finalize(self, *, min_calibration_confidence: float, use_globustvp: bool = True):  # noqa: ANN001
+            assert min_calibration_confidence == 0.1
+            assert use_globustvp is False
+            return FakeLiveCalibration()
+
+    def fake_speed_update(*_args, **_kwargs) -> SpeedGateMetrics:  # noqa: ANN002, ANN003
+        return SpeedGateMetrics(
+            valid=True,
+            speed_valid=True,
+            speed_status="valid",
+            calibration_confidence=0.92,
+            image_point=(10, 10),
+            image_trail=[(10, 10)],
+            world_point_m=(0.0, 1.0),
+            heading_deg=0.0,
+            speed_kmh=16.0,
+            gate_id=1,
+            trajectory_reason=None,
+        )
+
+    monkeypatch.setattr(offline_runner, "SceneGeometryBootstrapV2", FakeLiveBootstrap)
+    monkeypatch.setattr(
+        offline_runner,
+        "build_speed_gates",
+        lambda *_args, **_kwargs: [
+            SpeedGate(gate_id=0, longitudinal_m=0.0, image_point=(0.0, 0.0)),
+            SpeedGate(gate_id=1, longitudinal_m=3.0, image_point=(0.0, 3.0)),
+            SpeedGate(gate_id=2, longitudinal_m=6.0, image_point=(0.0, 6.0)),
+        ],
+    )
+    monkeypatch.setattr(offline_runner, "update_track_speed_gates", fake_speed_update)
+
+    video_path = tmp_path / "live.mp4"
+    _write_video(video_path, frame_count=12)
+    pipeline = _build_pipeline(
+        smoking_detector=FakeSmokingDetector("none"),
+        phone_detector=FakePhoneDetector("none"),
+        qod_scorer=FakeNoQodScorer(),
+        debug_enabled=False,
+        enable_async_scene_calibration=True,
+        async_scene_calibration_bootstrap_frames=2,
+        async_scene_min_calibration_confidence=0.1,
+        sample_every_n_frames=1,
+    )
+    pipeline.process_video(video_path)
+    if pipeline._async_scene_worker is not None:
+        pipeline._async_scene_worker.join(timeout=1.0)
+    pipeline._poll_async_scene_calibration()
+
+    assert len(FakeLiveBootstrap.instances) >= 2
+    assert FakeLiveBootstrap.instances[0].sampled_frames >= 2
+    assert pipeline.scene_calibration.ready is True
+    assert pipeline.speed_gates
+    assert pipeline.async_scene_calibration_enabled is False
+    assert pipeline.pending_contact_history
 
 
 def test_write_annotated_video_creates_mp4(tmp_path: Path) -> None:

@@ -30,6 +30,8 @@ class SpeedGateMetrics:
     speed_kmh: float | None
     gate_id: int | None
     trajectory_reason: str | None = None
+    speed_kmh_max: float | None = None
+    speed_source: str | None = None
 
 
 @dataclass(slots=True)
