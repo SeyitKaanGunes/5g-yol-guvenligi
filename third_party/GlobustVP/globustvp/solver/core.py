@@ -1,4 +1,5 @@
 import numpy as np
+import time
 from typing import Dict, Tuple
 
 from .sdp_solver import solve_sdp
@@ -40,10 +41,23 @@ def globustvp(
     est_vps, est_corrs, line_id_pool, reverse_pool = reset()
     is_fast_solver = param.get("is_fast_solver", False)
 
+    # PATCH (5g_guvenlik): the retry loop below has no upper bound upstream;
+    # on scenes without a clean orthogonal VP triplet it resets forever. Bound
+    # it by attempts and wall-clock so callers can fail closed.
+    max_attempts = int(param.get("max_attempts", 0)) or None
+    time_budget = float(param.get("time_budget_secs", 0.0)) or None
+    attempts = 0
+    started = time.time()
+
     if is_fast_solver:
         largest_bin_idxes = generate_bin(all_2D_lines, param)
 
     while True:
+        attempts += 1
+        if (max_attempts is not None and attempts > max_attempts) or (
+            time_budget is not None and (time.time() - started) > time_budget
+        ):
+            return False, np.array([]), np.array([])
         active_lines = para_lines[line_id_pool]
         active_uncertainty = uncertainty[line_id_pool]
         active_size = len(active_lines)

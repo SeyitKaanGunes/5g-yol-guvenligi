@@ -191,8 +191,9 @@ def _estimate_vanishing_points(gray_image: np.ndarray) -> tuple[bool, list[tuple
     # explodes with line count (observed: hours on a 4K street composite, while
     # the sample parking-lot scenes stay far below this cap). Keep the longest
     # lines: caps the problem size without affecting simple scenes.
+    # Layout is homogeneous (6, N): rows (x1, y1, 1, x2, y2, 1).
     if lines_2d.shape[1] > 250:
-        lengths = np.hypot(lines_2d[2] - lines_2d[0], lines_2d[3] - lines_2d[1])
+        lengths = np.hypot(lines_2d[3] - lines_2d[0], lines_2d[4] - lines_2d[1])
         keep = np.argsort(-lengths)[:250]
         lines_2d = lines_2d[:, keep]
     intrinsics = _build_intrinsics(gray_image.shape[:2])
@@ -211,6 +212,11 @@ def _estimate_vanishing_points(gray_image: np.ndarray) -> tuple[bool, list[tuple
         # unaffected; non-converged ones surface as a failed (fail-closed)
         # calibration instead of a hung pipeline.
         "solver_opts": {"max_iters": 20000, "time_limit_secs": 20.0},
+        # Bound the solver's outer retry loop too (patched into our vendored
+        # GlobustVP): scenes without a clean orthogonal VP triplet otherwise
+        # reset and retry forever, one SDP solve per retry.
+        "max_attempts": 120,
+        "time_budget_secs": 45.0,
     }
     try:
         status, estimated_vps, _estimated_corrs = globustvp(normalized_lines, para_lines, uncertainty, params)
