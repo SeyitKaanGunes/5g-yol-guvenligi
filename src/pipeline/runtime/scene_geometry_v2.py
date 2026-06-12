@@ -48,6 +48,7 @@ class SceneCalibrationV2:
     stripe_fit_residual_px: float | None = None
     vp_line_distance_px: float | None = None
     frame_shape: tuple[int, int] | None = None
+    focal_estimate: dict[str, object] | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -56,6 +57,7 @@ class SceneCalibrationV2:
             "reason": self.reason,
             "sampled_frames": int(self.sampled_frames),
             "track_point_count": int(self.track_point_count),
+            "focal_estimate": self.focal_estimate,
             "stripe_count": int(self.stripe_count),
             "selected_vp": (
                 None
@@ -428,6 +430,23 @@ class SceneGeometryBootstrapV2:
         self.sampled_frames += 1
 
     def finalize(self, *, min_calibration_confidence: float, use_globustvp: bool = True) -> SceneCalibrationV2:
+        calibration = self._finalize_geometry(
+            min_calibration_confidence=min_calibration_confidence,
+            use_globustvp=use_globustvp,
+        )
+        # Per-camera focal diagnostic from orthogonal vanishing points; attached
+        # regardless of whether the ground-plane calibration succeeded, because
+        # the plate-metric speed branch can use it even without zebra scale.
+        if self.background_gray is not None:
+            try:
+                from pipeline.runtime.focal_estimation import estimate_focal_from_gray
+
+                calibration.focal_estimate = estimate_focal_from_gray(self.background_gray).to_dict()
+            except Exception:  # noqa: BLE001 - diagnostics must never break calibration
+                calibration.focal_estimate = None
+        return calibration
+
+    def _finalize_geometry(self, *, min_calibration_confidence: float, use_globustvp: bool = True) -> SceneCalibrationV2:
         if self.frame_shape is None or self.background_gray is None:
             return SceneCalibrationV2(
                 ready=False,

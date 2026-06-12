@@ -148,7 +148,11 @@
       "prefer_over_gate": true,
       "reuse_ttl_ms": 800.0,
       "max_speed_kmh": 200.0,
-      "_note": "focal_px is camera+resolution specific (measured at focal_calibration_frame_width_px from orthogonal vanishing points). Re-calibrate per camera; set enabled=false or supply the new focal for a different camera."
+      "auto_focal": {
+        "enabled": true,
+        "_note": "Used ONLY when focal_px above is null: the runtime then estimates the focal once per video from orthogonal vanishing points (fail-closed if the scene has too few reliable lines). A calibrated focal_px always takes precedence."
+      },
+      "_note": "focal_px is camera+resolution specific (measured at focal_calibration_frame_width_px from orthogonal vanishing points). For a different camera either re-calibrate focal_px, or set it to null to let auto_focal estimate it per scene (~+/-25% accuracy), or set enabled=false."
     }
   },
   "derived_label_rules": {

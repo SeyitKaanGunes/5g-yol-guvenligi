@@ -577,13 +577,24 @@ class OfflinePipeline:
         # When it yields a confident estimate it is preferred over the gate speed;
         # otherwise the gate speed (or fail-closed suppression) is kept.
         plate_metric_settings = dict(plate_metric_config or {})
+        auto_focal_settings = dict(plate_metric_settings.get("auto_focal") or {})
         self.plate_metric_estimator: PlateMetricSpeedEstimator | None = None
         self.plate_metric_prefer_over_gate = False
         self.plate_metric_reuse_ttl_ms = 0.0
+        # Auto focal fills in ONLY when no calibrated focal_px is configured: an
+        # explicit calibration always beats the cruder per-scene VP estimate.
+        self.plate_metric_auto_focal_enabled = bool(auto_focal_settings.get("enabled", False)) and not plate_metric_settings.get("focal_px")
+        self._plate_metric_auto_focal_applied = False
         self._plate_metric_cache: dict[str, tuple[float, PlateMetricSpeedResult]] = {}
-        if bool(plate_metric_settings.get("enabled", False)) and plate_metric_settings.get("focal_px"):
+        if bool(plate_metric_settings.get("enabled", False)) and (
+            plate_metric_settings.get("focal_px") or self.plate_metric_auto_focal_enabled
+        ):
             self.plate_metric_estimator = PlateMetricSpeedEstimator(
-                focal_px=float(plate_metric_settings["focal_px"]),
+                focal_px=(
+                    float(plate_metric_settings["focal_px"])
+                    if plate_metric_settings.get("focal_px")
+                    else None
+                ),
                 plate_width_m=float(plate_metric_settings.get("plate_width_m", 0.520)),
                 focal_calibration_frame_width_px=(
                     float(plate_metric_settings["focal_calibration_frame_width_px"])
@@ -600,6 +611,7 @@ class OfflinePipeline:
             )
             self.plate_metric_prefer_over_gate = bool(plate_metric_settings.get("prefer_over_gate", True))
             self.plate_metric_reuse_ttl_ms = float(plate_metric_settings.get("reuse_ttl_ms", 800.0))
+            self._apply_auto_focal_from_calibration()
         self.async_scene_calibration_enabled = bool(enable_async_scene_calibration) and not self.scene_calibration.ready
         self.async_scene_calibration_bootstrap_frames = max(1, int(async_scene_calibration_bootstrap_frames))
         self.async_scene_max_bootstrap_frames = max(
@@ -648,7 +660,21 @@ class OfflinePipeline:
         self.plate_regex = re.compile(r"^[0-9]{2}[A-Z]{1,3}[0-9]{2,4}$")
 
     def _downscale(self, frame, width: int, height: int):  # noqa: ANN001
-        return cv2.resize(frame, (width, height))
+        frame_height, frame_width = frame.shape[:2]
+        target_width, target_height = width, height
+        if (frame_width >= frame_height) != (target_width >= target_height):
+            # portrait input with a landscape target (or vice versa): swap the
+            # target box instead of stretching the frame across orientations
+            target_width, target_height = target_height, target_width
+        source_aspect = frame_width / max(frame_height, 1)
+        target_aspect = target_width / max(target_height, 1)
+        if abs(source_aspect - target_aspect) <= 0.05 * target_aspect:
+            return cv2.resize(frame, (target_width, target_height))
+        # aspect-preserving fit inside the target box (no distortion)
+        scale = min(target_width / frame_width, target_height / frame_height)
+        new_width = max(2, int(round(frame_width * scale)))
+        new_height = max(2, int(round(frame_height * scale)))
+        return cv2.resize(frame, (new_width, new_height))
 
     def _blur_variance(self, frame) -> float:  # noqa: ANN001
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -785,6 +811,7 @@ class OfflinePipeline:
             return
         self._async_scene_attempts += 1
         self.scene_calibration = calibration
+        self._apply_auto_focal_from_calibration()
         self.speed_gates = build_speed_gates(
             self.scene_calibration,
             gate_stride_intervals=self.speed_gate_stride_intervals,
@@ -1622,6 +1649,28 @@ class OfflinePipeline:
                     trajectory_reason=metrics.trajectory_reason,
                 )
         return metrics
+
+    def _apply_auto_focal_from_calibration(self) -> None:
+        """Adopt the per-camera VP focal estimate when no calibrated focal exists.
+
+        Applied at most once per run (stability over reactivity); a rejected or
+        missing estimate keeps the estimator disabled, i.e. fail-closed.
+        """
+        if (
+            not self.plate_metric_auto_focal_enabled
+            or self._plate_metric_auto_focal_applied
+            or self.plate_metric_estimator is None
+        ):
+            return
+        estimate = getattr(self.scene_calibration, "focal_estimate", None) or {}
+        if not estimate.get("accepted") or not estimate.get("focal_px"):
+            return
+        self.plate_metric_estimator.set_focal(
+            float(estimate["focal_px"]),
+            float(estimate["frame_width_px"]) if estimate.get("frame_width_px") else None,
+        )
+        self._plate_metric_cache.clear()
+        self._plate_metric_auto_focal_applied = True
 
     def _apply_plate_metric_speed(
         self,
