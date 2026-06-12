@@ -187,6 +187,14 @@ def _estimate_vanishing_points(gray_image: np.ndarray) -> tuple[bool, list[tuple
         return False, [], str(exc)
     if lines_2d.shape[1] < 6:
         return False, [], "not_enough_lines_for_globustvp"
+    # Cluttered backgrounds can yield thousands of lines and the SDP solve time
+    # explodes with line count (observed: hours on a 4K street composite, while
+    # the sample parking-lot scenes stay far below this cap). Keep the longest
+    # lines: caps the problem size without affecting simple scenes.
+    if lines_2d.shape[1] > 250:
+        lengths = np.hypot(lines_2d[2] - lines_2d[0], lines_2d[3] - lines_2d[1])
+        keep = np.argsort(-lengths)[:250]
+        lines_2d = lines_2d[:, keep]
     intrinsics = _build_intrinsics(gray_image.shape[:2])
     normalized_lines = normalize_lines(intrinsics, lines_2d).T
     para_lines = compute_backprojection_normals(normalized_lines)
@@ -199,8 +207,15 @@ def _estimate_vanishing_points(gray_image: np.ndarray) -> tuple[bool, list[tuple
         "is_fast_solver": True,
         "eigen_threshold": 1,
         "solver": "SCS",
+        # Backstop: never let one SDP run unbounded. Converged solutions are
+        # unaffected; non-converged ones surface as a failed (fail-closed)
+        # calibration instead of a hung pipeline.
+        "solver_opts": {"max_iters": 20000, "time_limit_secs": 20.0},
     }
-    status, estimated_vps, _estimated_corrs = globustvp(normalized_lines, para_lines, uncertainty, params)
+    try:
+        status, estimated_vps, _estimated_corrs = globustvp(normalized_lines, para_lines, uncertainty, params)
+    except Exception as exc:  # noqa: BLE001 - solver failures must fail closed, not crash the run
+        return False, [], f"globustvp_error:{type(exc).__name__}"
     if not status or estimated_vps.size == 0:
         return False, [], "globustvp_solver_failed"
     candidates: list[tuple[float, float]] = []
