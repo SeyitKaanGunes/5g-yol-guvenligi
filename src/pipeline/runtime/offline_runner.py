@@ -454,6 +454,7 @@ class OfflinePipeline:
         async_scene_max_attempts: int = 4,
         ocr_consensus_window_frames: int = 7,
         min_vehicle_visible_ratio: float = 0.85,
+        exit_face_min_confidence: float = 0.50,
     ) -> None:
         self.vehicle_detector = vehicle_detector
         self.plate_detector = plate_detector
@@ -622,6 +623,7 @@ class OfflinePipeline:
         self.async_scene_max_attempts = max(1, int(async_scene_max_attempts))
         self.ocr_consensus_window_frames = ocr_consensus_window_frames
         self.min_vehicle_visible_ratio = min_vehicle_visible_ratio
+        self.exit_face_min_confidence = exit_face_min_confidence
         self.phone_history: dict[str, deque[bool]] = {}
         self.smoking_history: dict[str, deque[bool]] = {}
         self.cabin_label_streaks: dict[tuple[str, str], int] = {}
@@ -1135,17 +1137,31 @@ class OfflinePipeline:
         vehicle_near_edge: bool,
     ) -> tuple[BoundingBox | None, list[str]]:
         tags: list[str] = []
-        valid_faces: list[BoundingBox] = []
+        allowed_faces: list[BoundingBox] = []
         rejected_low_position = False
         for face in faces:
             if not self._face_allowed(face.bbox, vehicle_bbox):
                 rejected_low_position = True
                 continue
-            if vehicle_near_edge and previous_face_bbox is not None and self._iou(face.bbox, previous_face_bbox) < self.anchor_exit_previous_iou_min:
-                continue
-            valid_faces.append(face.bbox)
+            allowed_faces.append(face.bbox)
         if rejected_low_position:
             tags.append("driver_face_rejected_low_position")
+        valid_faces = allowed_faces
+        if vehicle_near_edge and previous_face_bbox is not None and allowed_faces:
+            edge_matched = [
+                bbox
+                for bbox in allowed_faces
+                if self._iou(bbox, previous_face_bbox) >= self.anchor_exit_previous_iou_min
+            ]
+            if edge_matched:
+                valid_faces = edge_matched
+            else:
+                # Exit phase: apparent motion peaks right when the driver is
+                # closest, so the previous-face IoU can hit zero on every
+                # candidate. Rejecting them all loses the most detectable
+                # frames; keep the allowed set and let the jump/wrong-side
+                # gates arbitrate instead.
+                tags.append("driver_face_edge_iou_fallback")
         if not valid_faces:
             return None, tags
         stable_faces = [
@@ -1387,6 +1403,25 @@ class OfflinePipeline:
             tags.append("driver_face_dropped_low_visibility")
         tags.append("driver_face_missing")
         return None, None, None, tags, visible_ratio
+
+    def _anchor_validity(
+        self,
+        driver_roi_bbox: BoundingBox | None,
+        visible_ratio: float,
+        face_confidence: float | None,
+    ) -> tuple[bool, str | None]:
+        if driver_roi_bbox is None:
+            return False, None
+        if visible_ratio >= self.min_vehicle_visible_ratio:
+            return True, None
+        if face_confidence is not None and face_confidence >= self.exit_face_min_confidence:
+            # The vehicle is partially out of frame, but the ROI comes from a
+            # fresh, confident face detection (the hold path never fires below
+            # the visibility floor). The exit phase is when the driver fills
+            # the most pixels, so keep behavior analysis alive instead of
+            # failing closed on vehicle visibility alone.
+            return True, "driver_face_low_visibility_override"
+        return False, None
 
     def _update_phone_evidence(
         self,
@@ -2334,7 +2369,9 @@ class OfflinePipeline:
                 source_vehicle_bbox = self._scale_bbox(track.bbox, low_frame, source_frame)
                 source_driver_roi_bbox = self._scale_bbox(driver_roi_bbox, low_frame, source_frame)
                 source_face_anchor_bbox = self._scale_bbox(face_anchor_bbox, low_frame, source_frame)
-                anchor_valid = driver_roi_bbox is not None and visible_ratio >= self.min_vehicle_visible_ratio
+                anchor_valid, anchor_validity_tag = self._anchor_validity(driver_roi_bbox, visible_ratio, face_anchor_conf)
+                if anchor_validity_tag is not None:
+                    driver_anchor_tags = list(driver_anchor_tags) + [anchor_validity_tag]
                 run_face_orientation = anchor_valid and self._should_run_support_signal(
                     track_id=track_id,
                     sample_count=sample_count,
@@ -2931,6 +2968,7 @@ def run_offline_pipeline(
         tracker_weights={key: float(value) for key, value in tracker_config["weights"].items()},
         anchor_hold_frames=int(driver_anchor_config["hold_frames"]),
         min_vehicle_visible_ratio=float(driver_anchor_config["min_vehicle_visible_ratio"]),
+        exit_face_min_confidence=float(driver_anchor_config.get("exit_face_min_confidence", 0.50)),
         face_search_top_offset_ratio=float(driver_anchor_config["face_search_top_offset_ratio"]),
         face_search_height_ratio=float(driver_anchor_config["face_search_height_ratio"]),
         face_search_side_margin_ratio=float(driver_anchor_config["face_search_side_margin_ratio"]),

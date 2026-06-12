@@ -785,6 +785,33 @@ def test_offline_pipeline_rejects_large_face_jump() -> None:
     assert "driver_face_selected_single" in second_tags
 
 
+def test_offline_pipeline_keeps_face_near_edge_when_iou_gate_would_reject_all() -> None:
+    pipeline = _build_pipeline(face_anchor_model=FakeFaceAnchorModel([True, True]))
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    centered_bbox = BoundingBox(x_min=120, y_min=90, x_max=320, y_max=270)
+    first_roi, first_face, _conf, _tags, _ratio = pipeline._resolve_driver_anchor("1", frame, centered_bbox)
+    assert first_roi is not None
+    assert first_face is not None
+    exiting_bbox = BoundingBox(x_min=400, y_min=90, x_max=640, y_max=270)
+    second_roi, second_face, _conf2, tags, _ratio2 = pipeline._resolve_driver_anchor("1", frame, exiting_bbox)
+    assert second_roi is not None
+    assert second_face is not None
+    assert "driver_face_edge_iou_fallback" in tags
+
+
+def test_offline_pipeline_anchor_validity_trusts_confident_face_on_low_visibility() -> None:
+    pipeline = _build_pipeline()
+    roi = BoundingBox(x_min=10, y_min=10, x_max=50, y_max=50)
+    assert pipeline._anchor_validity(roi, 1.0, None) == (True, None)
+    valid, tag = pipeline._anchor_validity(roi, 0.7, 0.9)
+    assert valid
+    assert tag == "driver_face_low_visibility_override"
+    valid, tag = pipeline._anchor_validity(roi, 0.7, 0.3)
+    assert not valid
+    assert tag is None
+    assert pipeline._anchor_validity(None, 1.0, 0.9) == (False, None)
+
+
 def test_offline_pipeline_rejects_low_face_anchor(tmp_path: Path) -> None:
     video_path = tmp_path / "video_low_face.mp4"
     _write_video(video_path)

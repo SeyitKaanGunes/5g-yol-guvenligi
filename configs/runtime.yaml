@@ -53,6 +53,7 @@
     "max_face_center_y_ratio": 0.62,
     "exit_edge_margin_ratio": 0.03,
     "exit_previous_iou_min": 0.10,
+    "exit_face_min_confidence": 0.50,
     "min_single_face_right_ratio": 0.46,
     "previous_face_keep_iou_min": 0.12,
     "max_face_jump_x_ratio": 0.18,
