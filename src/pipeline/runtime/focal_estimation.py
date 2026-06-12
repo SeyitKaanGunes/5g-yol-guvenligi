@@ -107,24 +107,33 @@ def _detect_segments(gray: np.ndarray, min_length_px: float) -> list[_Segment]:
     return segments
 
 
-def _angular_residuals_deg(point: np.ndarray, segments: list[_Segment]) -> np.ndarray:
+def _family_arrays(segments: list[_Segment]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Precompute (midpoints[n,2], unit directions[n,2], lengths[n]) once."""
+    midpoints = np.asarray([(s.p1 + s.p2) * 0.5 for s in segments], dtype=np.float64)
+    directions = np.asarray([s.p2 - s.p1 for s in segments], dtype=np.float64)
+    lengths = np.linalg.norm(directions, axis=1)
+    directions = directions / np.maximum(lengths[:, None], 1e-9)
+    return midpoints, directions, lengths
+
+
+def _angular_residuals_deg_fast(
+    point: np.ndarray, midpoints: np.ndarray, directions: np.ndarray
+) -> np.ndarray:
     """Angle (deg) between each segment direction and its direction to the VP.
 
     Scale-invariant: a distant (near-infinity) VP from a near-parallel family
     yields tiny angles, whereas an absolute pixel residual would explode there.
+    Fully vectorised — this runs inside the RANSAC loop.
     """
-    residuals: list[float] = []
-    for segment in segments:
-        midpoint = (segment.p1 + segment.p2) * 0.5
-        to_vp = point - midpoint
-        seg_dir = segment.p2 - segment.p1
-        norm = float(np.linalg.norm(to_vp)) * float(np.linalg.norm(seg_dir))
-        if norm <= 1e-9:
-            residuals.append(90.0)
-            continue
-        cosine = abs(float(to_vp @ seg_dir)) / norm
-        residuals.append(degrees(np.arccos(np.clip(cosine, -1.0, 1.0))))
-    return np.asarray(residuals, dtype=np.float64)
+    to_vp = point[None, :] - midpoints
+    norms = np.linalg.norm(to_vp, axis=1)
+    cosine = np.abs(np.einsum("ij,ij->i", to_vp, directions)) / np.maximum(norms, 1e-9)
+    return np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0)))
+
+
+def _angular_residuals_deg(point: np.ndarray, segments: list[_Segment]) -> np.ndarray:
+    midpoints, directions, _ = _family_arrays(segments)
+    return _angular_residuals_deg_fast(point, midpoints, directions)
 
 
 def _fit_vanishing_point(segments: list[_Segment]) -> tuple[np.ndarray | None, float | None, int]:
@@ -168,7 +177,7 @@ def _fit_vanishing_point(segments: list[_Segment]) -> tuple[np.ndarray | None, f
     # segment pairs, intersect, and keep the VP with the strongest
     # length-weighted angular consensus, then refit on its inliers.
     rng = np.random.default_rng(11)
-    lengths = np.asarray([s.length for s in segments], dtype=np.float64)
+    midpoints, directions, lengths = _family_arrays(segments)
     best_inliers: np.ndarray | None = None
     best_score = 0.0
     inlier_angle_deg = 1.0
@@ -179,8 +188,8 @@ def _fit_vanishing_point(segments: list[_Segment]) -> tuple[np.ndarray | None, f
         cross = np.cross(l1, l2)
         if abs(cross[2]) < 1e-9:
             continue
-        candidate = cross[:2] / cross[2]
-        angles = _angular_residuals_deg(np.asarray(candidate, dtype=np.float64), segments)
+        candidate = np.asarray(cross[:2] / cross[2], dtype=np.float64)
+        angles = _angular_residuals_deg_fast(candidate, midpoints, directions)
         inliers = angles <= inlier_angle_deg
         score = float(lengths[inliers].sum())
         if score > best_score:
@@ -207,19 +216,32 @@ def _focal_from_orthogonal_vps(v1: np.ndarray, v2: np.ndarray, principal: np.nda
 
 
 def _cluster_by_angle(segments: list[_Segment], linkage_deg: float = 10.0) -> list[list[_Segment]]:
-    """Greedy 1D angle clustering (circular over 180 degrees)."""
+    """Greedy 1D angle clustering (circular over 180 degrees).
+
+    Cluster centers are length-weighted running means (incremental), so the
+    pass stays O(n * k) with tiny constants even on cluttered backgrounds.
+    """
     remaining = sorted(segments, key=lambda s: s.angle_deg)
     clusters: list[list[_Segment]] = []
+    centers: list[float] = []
+    center_weights: list[float] = []
     for segment in remaining:
         placed = False
-        for cluster in clusters:
-            center = float(np.median([s.angle_deg for s in cluster]))
+        for index, center in enumerate(centers):
             if _angle_delta(segment.angle_deg, center) <= linkage_deg:
-                cluster.append(segment)
+                clusters[index].append(segment)
+                weight = center_weights[index] + segment.length
+                # circular-safe incremental update: walk the center toward the
+                # new angle along the short arc
+                delta = ((segment.angle_deg - center + 90.0) % 180.0) - 90.0
+                centers[index] = center + delta * (segment.length / weight)
+                center_weights[index] = weight
                 placed = True
                 break
         if not placed:
             clusters.append([segment])
+            centers.append(segment.angle_deg)
+            center_weights.append(segment.length)
     clusters.sort(key=lambda c: -sum(s.length for s in c))
     return clusters
 
@@ -250,6 +272,11 @@ def estimate_focal_from_gray(
     min_length = max(22.0, 0.02 * width)
 
     segments = _detect_segments(gray, min_length)
+    # Cluttered backgrounds (max-composites with ghost edges) can yield tens of
+    # thousands of segments; the structure lives in the LONG ones. Hard cap for
+    # bounded runtime.
+    if len(segments) > 1500:
+        segments = sorted(segments, key=lambda s: -s.length)[:1500]
     vertical = [s for s in segments if _angle_delta(s.angle_deg, 90.0) <= 22.0]
     horizontal = [s for s in segments if _angle_delta(s.angle_deg, 90.0) > 22.0]
     meta: dict[str, Any] = {

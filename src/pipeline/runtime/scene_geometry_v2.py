@@ -407,6 +407,11 @@ class SceneGeometryBootstrapV2:
         self.track_points: list[tuple[float, float]] = []
         self.background_gray: np.ndarray | None = None
         self.frame_shape: tuple[int, int] | None = None
+        # Separate small median stack for focal estimation: the max-composite
+        # used for zebra detection is full of ghost edges that poison line
+        # families, a median background suppresses moving objects cleanly.
+        self._focal_frames: list[np.ndarray] = []
+        self._focal_frame_limit = 25
 
     def add_sample(self, frame: np.ndarray, visible_tracks: list[Track]) -> None:
         if self.sampled_frames >= self.calibration_bootstrap_frames:
@@ -427,6 +432,13 @@ class SceneGeometryBootstrapV2:
             self.background_gray = candidate
         else:
             self.background_gray = np.maximum(self.background_gray, candidate)
+        if len(self._focal_frames) < self._focal_frame_limit:
+            if width > 1280:
+                scale = 1280.0 / width
+                small = cv2.resize(gray, (1280, int(round(height * scale))), interpolation=cv2.INTER_AREA)
+            else:
+                small = gray
+            self._focal_frames.append(small)
         self.sampled_frames += 1
 
     def finalize(self, *, min_calibration_confidence: float, use_globustvp: bool = True) -> SceneCalibrationV2:
@@ -437,11 +449,27 @@ class SceneGeometryBootstrapV2:
         # Per-camera focal diagnostic from orthogonal vanishing points; attached
         # regardless of whether the ground-plane calibration succeeded, because
         # the plate-metric speed branch can use it even without zebra scale.
-        if self.background_gray is not None:
+        # The median stack suppresses moving vehicles; estimates are rescaled
+        # back to the original frame width.
+        if self._focal_frames or self.background_gray is not None:
             try:
                 from pipeline.runtime.focal_estimation import estimate_focal_from_gray
 
-                calibration.focal_estimate = estimate_focal_from_gray(self.background_gray).to_dict()
+                if self._focal_frames:
+                    median_bg = np.median(
+                        np.stack(self._focal_frames).astype(np.float32), axis=0
+                    ).astype(np.uint8)
+                    estimate = estimate_focal_from_gray(median_bg)
+                    if self.frame_shape is not None and estimate.focal_px is not None:
+                        full_width = self.frame_shape[1]
+                        ratio = full_width / float(estimate.frame_width_px)
+                        estimate.focal_px = estimate.focal_px * ratio
+                        estimate.frame_width_px = full_width
+                    elif self.frame_shape is not None:
+                        estimate.frame_width_px = self.frame_shape[1]
+                else:
+                    estimate = estimate_focal_from_gray(self.background_gray)
+                calibration.focal_estimate = estimate.to_dict()
             except Exception:  # noqa: BLE001 - diagnostics must never break calibration
                 calibration.focal_estimate = None
         return calibration
