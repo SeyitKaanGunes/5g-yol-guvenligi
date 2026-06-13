@@ -128,6 +128,7 @@ class RuntimeModelBundle:
     fatigue_model: Any
     ocr_model: Any
     pose_estimator: Any = None
+    pose_cig_detector: Any = None
 
 
 class RuntimeModelCache:
@@ -343,6 +344,7 @@ def _build_runtime_model_bundle(config: dict[str, Any], project_root: Path, sign
             rec_char_dict_path=ocr_dict_path,
         ),
         pose_estimator=_build_pose_estimator(config, project_root),
+        pose_cig_detector=_build_pose_cig_detector(config, smoking_config, project_root, smoking_model_path),
     )
 
 
@@ -358,6 +360,23 @@ def _build_pose_estimator(config: dict[str, Any], project_root: Path) -> Any:
         model_path=pose_model_path,
         score_threshold=float(pose_config.get("score_threshold", 0.25)),
         image_size=int(pose_config.get("image_size", 640)),
+    )
+
+
+def _build_pose_cig_detector(config: dict[str, Any], smoking_config: dict[str, Any], project_root: Path, smoking_model_path: Path) -> Any:
+    """Second cigarette-detector instance at a LOW threshold for the pose-
+
+    anchored mouth ROI. Kept separate from the main smoking detector so the
+    existing face-anchor smoking path keeps its higher threshold.
+    """
+    pose_config = config.get("pose_estimator") or {}
+    smoking_pose = pose_config.get("smoking") or {}
+    if not pose_config.get("enabled", False) or not smoking_pose.get("enabled", False):
+        return None
+    return LocalSmokingDetectorModel(
+        model_path=smoking_model_path,
+        score_threshold=float(smoking_pose.get("detector_threshold", 0.12)),
+        image_size=int(smoking_config["image_size"]),
     )
 
 
@@ -377,6 +396,8 @@ class OfflinePipeline:
         fatigue_model=None,  # noqa: ANN001
         pose_estimator=None,  # noqa: ANN001
         pose_phone_settings: dict[str, Any] | None = None,
+        pose_cig_detector=None,  # noqa: ANN001
+        pose_smoking_settings: dict[str, Any] | None = None,
         scene_calibration: SceneCalibration | None = None,
         sample_every_n_frames: int = 3,
         max_analyzed_tracks_per_frame: int = 3,
@@ -494,7 +515,15 @@ class OfflinePipeline:
         self.face_orientation_model = face_orientation_model
         self.fatigue_model = fatigue_model
         self.pose_estimator = pose_estimator
+        self.pose_cig_detector = pose_cig_detector
         pose_phone = pose_phone_settings or {}
+        pose_smoking = pose_smoking_settings or {}
+        self.pose_smoking_enabled = pose_cig_detector is not None and bool(pose_smoking.get("enabled", True))
+        self.pose_smoking_cig_threshold = float(pose_smoking.get("cig_threshold", 0.25))
+        self.pose_smoking_required_hits = int(pose_smoking.get("required_hits", 4))
+        self.pose_smoking_window_frames = max(1, int(pose_smoking.get("window_frames", 5)))
+        self.pose_smoking_mouth_scale = float(pose_smoking.get("mouth_box_scale", 0.7))
+        self.pose_smoking_mouth_down = float(pose_smoking.get("mouth_down_shift", 0.25))
         self.pose_phone_enabled = pose_estimator is not None and bool(pose_phone.get("enabled", True))
         self.pose_phone_wrist_ear_ratio = float(pose_phone.get("wrist_ear_ratio", 0.85))
         self.pose_phone_raised_margin = float(pose_phone.get("raised_margin", 1.0))
@@ -670,8 +699,10 @@ class OfflinePipeline:
         self.phone_pose_history: dict[str, deque[bool]] = {}
         self.pose_debug_enabled = bool(os.environ.get("POSE_DEBUG"))
         self._last_pose_debug: dict | None = None
+        self._last_smoking_debug: dict | None = None
         self.pose_debug_metrics: list[dict] = []
         self.smoking_history: dict[str, deque[bool]] = {}
+        self.smoking_pose_history: dict[str, deque[bool]] = {}
         # Tracks that have shown a confirmed phone/cigarette behavior at any
         # point: once latched, dangerous_driving is suppressed for the track so
         # an object-distraction video is not also reported as dangerous on the
@@ -1285,6 +1316,9 @@ class OfflinePipeline:
         smoking_history = self.smoking_history.get(track_id)
         if smoking_history is not None:
             smoking_history.clear()
+        smoking_pose_history = self.smoking_pose_history.get(track_id)
+        if smoking_pose_history is not None:
+            smoking_pose_history.clear()
         anchor_state = self.anchor_state.get(track_id)
         if anchor_state is not None:
             anchor_state.smoking_roi_bbox = None
@@ -1629,24 +1663,30 @@ class OfflinePipeline:
         # different person and shifts the keypoints, so keep it consistent.
         return max(sizable, key=lambda p: (p.box.x_min + p.box.x_max) / 2.0)
 
-    def _phone_pose_hit(
+    def _detect_driver_pose(
         self,
         source_frame: np.ndarray,
         vehicle_bbox: BoundingBox | None,
-        face_anchor_bbox: BoundingBox | None,
-    ) -> bool:
-        self._last_pose_debug = None
-        if not self.pose_phone_enabled or self.pose_estimator is None or vehicle_bbox is None:
-            return False
+    ) -> PosePerson | None:
+        """Run pose on the driver-cabin ROI and return the driver person.
+
+        Computed once per frame and shared by the phone (hand-to-ear) and
+        smoking (mouth) gesture checks.
+        """
+        if self.pose_estimator is None or vehicle_bbox is None:
+            return None
         cabin_roi = self._driver_cabin_roi(vehicle_bbox, source_frame.shape)
         if cabin_roi.x_max - cabin_roi.x_min < 8 or cabin_roi.y_max - cabin_roi.y_min < 8:
-            return False
+            return None
         try:
             people = self.pose_estimator.predict_roi(source_frame, cabin_roi)
         except Exception:  # noqa: BLE001 - vision must never crash the pipeline
-            return False
-        driver = self._select_driver_pose(people, face_anchor_bbox)
-        if driver is None:
+            return None
+        return self._select_driver_pose(people, None)
+
+    def _phone_gesture_from_driver(self, driver: PosePerson | None) -> bool:
+        self._last_pose_debug = None
+        if not self.pose_phone_enabled or driver is None:
             return False
         head_scale = self._pose_head_scale(driver.keypoints)
         if head_scale is None:
@@ -1658,8 +1698,71 @@ class OfflinePipeline:
             self._last_pose_debug = {
                 "ratio": None if ratio is None else round(float(ratio), 3),
                 "nose_conf": round(float(nose[2]), 3),
-                "n_people": len(people),
                 "hit": bool(hit),
+            }
+        return hit
+
+    def _phone_pose_hit(
+        self,
+        source_frame: np.ndarray,
+        vehicle_bbox: BoundingBox | None,
+        face_anchor_bbox: BoundingBox | None,  # noqa: ARG002 - kept for call-site/test symmetry
+    ) -> bool:
+        return self._phone_gesture_from_driver(self._detect_driver_pose(source_frame, vehicle_bbox))
+
+    def _pose_mouth_roi(
+        self,
+        driver: PosePerson,
+        head_scale: float,
+        frame_shape: tuple[int, int, int] | tuple[int, int],
+    ) -> BoundingBox | None:
+        nose = driver.keypoints[self._POSE_NOSE]
+        if nose[2] <= self.pose_phone_min_keypoint_conf:
+            return None
+        cx = float(nose[0])
+        cy = float(nose[1] + self.pose_smoking_mouth_down * head_scale)
+        half = self.pose_smoking_mouth_scale * head_scale
+        x_min = max(0, int(cx - half))
+        y_min = max(0, int(cy - half))
+        x_max = min(int(frame_shape[1]), int(cx + half))
+        y_max = min(int(frame_shape[0]), int(cy + half))
+        if x_max - x_min < 8 or y_max - y_min < 8:
+            return None
+        return BoundingBox(x_min=x_min, y_min=y_min, x_max=x_max, y_max=y_max)
+
+    def _smoking_gesture_from_driver(self, driver: PosePerson | None, source_frame: np.ndarray) -> bool:
+        """Cigarette detection in a tight pose-anchored mouth ROI.
+
+        The face-anchor mouth ROI misses smoking when the face anchor drops or
+        the crop is too coarse; a tight ROI built from the pose nose keypoint
+        makes the cigarette far more detectable and excludes the hand-at-ear
+        region that drives false positives on phone clips.
+        """
+        self._last_smoking_debug = None
+        if not self.pose_smoking_enabled or self.pose_cig_detector is None or driver is None:
+            return False
+        head_scale = self._pose_head_scale(driver.keypoints)
+        if head_scale is None:
+            if self.pose_debug_enabled:
+                self._last_smoking_debug = {"cig_conf": None, "mouth_roi": False, "reason": "no_head_scale"}
+            return False
+        mouth_roi = self._pose_mouth_roi(driver, head_scale, source_frame.shape)
+        if mouth_roi is None:
+            if self.pose_debug_enabled:
+                self._last_smoking_debug = {"cig_conf": None, "mouth_roi": False, "reason": "no_mouth_roi"}
+            return False
+        try:
+            boxes = self.pose_cig_detector.predict_roi(source_frame, mouth_roi)
+        except Exception:  # noqa: BLE001 - vision must never crash the pipeline
+            return False
+        max_conf = max((box.confidence for box in boxes), default=0.0)
+        hit = max_conf >= self.pose_smoking_cig_threshold
+        if self.pose_debug_enabled:
+            self._last_smoking_debug = {
+                "cig_conf": round(float(max_conf), 3),
+                "mouth_roi": True,
+                "mouth_w": mouth_roi.x_max - mouth_roi.x_min,
+                "smoke_hit": bool(hit),
             }
         return hit
 
@@ -1667,6 +1770,11 @@ class OfflinePipeline:
         history = self.phone_pose_history.setdefault(track_id, deque(maxlen=self.pose_phone_window_frames))
         history.append(hit)
         return sum(1 for flag in history if flag) >= self.pose_phone_required_hits
+
+    def _update_smoking_pose_evidence(self, track_id: str, hit: bool) -> bool:
+        history = self.smoking_pose_history.setdefault(track_id, deque(maxlen=self.pose_smoking_window_frames))
+        history.append(hit)
+        return sum(1 for flag in history if flag) >= self.pose_smoking_required_hits
 
     def _update_smoking_evidence(
         self,
@@ -2148,6 +2256,7 @@ class OfflinePipeline:
         fatigue_metrics: FatigueFrameMetrics | None,
         kinematic_metrics: KinematicMetrics | None,
         supporting_objects: list[ObjectDetectionResult],
+        also_smoking: bool = False,
     ) -> list[str]:
         labels: list[str] = []
         cabin_labels = sorted({obj.label for obj in supporting_objects if obj.label.startswith("cabin:")})
@@ -2160,10 +2269,17 @@ class OfflinePipeline:
             and kinematic_metrics.speed_kmh is not None
             and float(kinematic_metrics.speed_kmh) >= self.dangerous_driving_speed_threshold_kmh
         )
-        direct_behavior_distraction = behavior_label in {"phone_call", "smoking"}
+        direct_behavior_distraction = behavior_label in {"phone_call", "smoking"} or also_smoking
 
         if behavior_label != "normal":
             labels.append(behavior_label)
+        # phone_call and smoking are not mutually exclusive (the driver can do
+        # both); _final_behavior must pick a single primary label for the
+        # annotation/QoD, but the derived_labels carry every confirmed
+        # violation, so emit smoking alongside the primary when it was
+        # independently detected.
+        if also_smoking and "smoking" not in labels:
+            labels.append("smoking")
         if cabin_distraction_present:
             labels.append("cabin_distraction_present")
             labels.extend(cabin_labels)
@@ -2275,7 +2391,15 @@ class OfflinePipeline:
             event = frame_events.get(track.track_id)
             vehicle_text = f"id:{track.track_id} {track.state}"
             if event is not None:
-                vehicle_text = f"{vehicle_text} {event.behavior_label}:{event.behavior_conf:.2f}"
+                # Show every confirmed violation, not just the single primary
+                # behavior label: phone_call and smoking can co-occur and both
+                # belong on the overlay (the data carries both in derived_labels).
+                violations = [
+                    label for label in event.derived_labels
+                    if label in ("phone_call", "smoking", "dangerous_driving")
+                ]
+                behavior_text = "+".join(violations) if violations else event.behavior_label
+                vehicle_text = f"{vehicle_text} {behavior_text}:{event.behavior_conf:.2f}"
             cv2.putText(
                 annotated,
                 vehicle_text,
@@ -2600,12 +2724,21 @@ class OfflinePipeline:
                 # Pose-based phone-call gesture (hand-to-ear). Runs from the
                 # vehicle box, independent of the face anchor, so it catches
                 # calls the object detector and the face-ROI phone search miss.
-                pose_phone_hit = self._phone_pose_hit(source_frame, source_vehicle_bbox, source_face_anchor_bbox)
+                driver_pose = self._detect_driver_pose(source_frame, source_vehicle_bbox)
+                pose_phone_hit = self._phone_gesture_from_driver(driver_pose)
                 if self.pose_debug_enabled and self._last_pose_debug is not None:
                     self.pose_debug_metrics.append(
                         {"frame_index": frame_index, "track_id": track_id, **self._last_pose_debug}
                     )
                 strong_phone_pose = self._update_phone_pose_evidence(track_id, pose_phone_hit)
+                pose_smoking_hit = self._smoking_gesture_from_driver(driver_pose, source_frame)
+                if self.pose_debug_enabled and self._last_smoking_debug is not None:
+                    self.pose_debug_metrics.append(
+                        {"frame_index": frame_index, "track_id": track_id, "kind": "smoking", **self._last_smoking_debug}
+                    )
+                strong_smoking_pose = self._update_smoking_pose_evidence(track_id, pose_smoking_hit)
+                if strong_smoking_pose:
+                    driver_anchor_tags = list(driver_anchor_tags) + ["smoking_pose_mouth"]
                 if strong_phone_pose:
                     driver_anchor_tags = list(driver_anchor_tags) + ["phone_call_pose_gesture"]
                 # Any phone-call gesture frame (even before the label is
@@ -2737,6 +2870,11 @@ class OfflinePipeline:
                     strong_smoking_pre, smoking_supporting_pre, smoking_conf_pre = self._update_smoking_evidence(track_id, smoking_boxes_pre)
                 else:
                     strong_smoking_pre, smoking_supporting_pre, smoking_conf_pre = self._update_smoking_evidence(track_id, smoking_boxes_pre)
+                # Pose-anchored mouth-ROI cigarette signal: an independent,
+                # face-anchor-free path that recovers smoking the coarse ROI
+                # misses. OR it into the smoking decision.
+                if strong_smoking_pose:
+                    strong_smoking_pre = True
                 smoking_boxes_effective_pre = smoking_boxes_pre if strong_smoking_pre else []
                 cabin_boxes_pre: list[ObjectDetectionResult] = []
                 cabin_supporting_pre: list[SupportingObjectRecord] = []
@@ -2903,6 +3041,7 @@ class OfflinePipeline:
                         "smoking_supporting_pre": smoking_supporting_pre,
                         "smoking_strong_pre": strong_smoking_pre,
                         "strong_phone_pose": strong_phone_pose,
+                        "strong_smoking_pose": strong_smoking_pose,
                         "cabin_boxes_pre": cabin_boxes_pre,
                         "cabin_supporting_pre": cabin_supporting_pre,
                         "smoking_search_roi": smoking_search_roi,
@@ -3012,7 +3151,7 @@ class OfflinePipeline:
                         behavior_post = self._final_behavior(
                             strong_phone=strong_phone,
                             phone_conf=phone_conf_post,
-                            smoking_detected=bool(smoking_boxes_post),
+                            smoking_detected=bool(smoking_boxes_post) or bool(analysis["strong_smoking_pose"]),
                             smoking_conf=max((box.confidence for box in smoking_boxes_post), default=0.0),
                         )
 
@@ -3027,12 +3166,22 @@ class OfflinePipeline:
                     any(box.label == "cigarette" for box in smoking_boxes_post),
                     bool(selection.inactive_tracks),
                 )
+                # Secondary smoking (surfaced ALONGSIDE a different primary
+                # behavior such as phone_call) is taken ONLY from the high-
+                # precision pose mouth-ROI path. The main cigarette object
+                # detector, when it fires on a phone-primary frame, is almost
+                # always a hand-at-face false positive (its confidence range
+                # overlaps real smoking and it cannot self-distinguish), so it
+                # must not augment a phone frame. The main detector still drives
+                # the PRIMARY smoking label when smoking stands alone.
+                also_smoking = bool(analysis["strong_smoking_pose"])
                 derived_labels = self._build_derived_labels(
                     behavior_label=behavior_post.label,
                     face_orientation_label=face_orientation_label,
                     fatigue_metrics=fatigue_metrics,
                     kinematic_metrics=kinematic_metrics,
                     supporting_objects=list(phone_boxes_post) + list(smoking_boxes_post) + list(cabin_boxes_post),
+                    also_smoking=also_smoking,
                 )
                 # Latch the track once a phone/cigarette behavior is confirmed,
                 # then keep dangerous_driving suppressed for it: an object-
@@ -3212,6 +3361,8 @@ def run_offline_pipeline(
         fatigue_model=bundle.fatigue_model,
         pose_estimator=bundle.pose_estimator,
         pose_phone_settings=(config.get("pose_estimator") or {}).get("phone_call"),
+        pose_cig_detector=bundle.pose_cig_detector,
+        pose_smoking_settings=(config.get("pose_estimator") or {}).get("smoking"),
         ocr_model=bundle.ocr_model,
         qod_scorer=bundle.qod_scorer,
         model_version=str(config["version"]),

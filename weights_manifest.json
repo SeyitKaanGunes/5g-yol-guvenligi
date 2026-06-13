@@ -1,5 +1,5 @@
 {
-  "hf_repo": "REPLACE_WITH_TEAM_HF_REPO",
+  "hf_repo": "alperen0420/5g-yol-guvenligi",
   "files": [
     {
       "dest": "yolov8s.pt",

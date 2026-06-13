@@ -42,7 +42,9 @@ REQUIRED_FILES = [
     "{CLIP_CACHE}/ViT-B-32.pt",
 ]
 
-DEFAULT_HF_REPO = "REPLACE_WITH_TEAM_HF_REPO"
+DEFAULT_HF_REPO = "alperen0420/5g-yol-guvenligi"
+# Manifest'te depo henuz ayarlanmadiginda kullanilan sentinel (guard kontrolu icin).
+UNSET_HF_REPO = "REPLACE_WITH_TEAM_HF_REPO"
 
 
 def resolve_dest(dest: str) -> Path:
@@ -125,7 +127,7 @@ def cmd_verify(check_hash: bool = True) -> int:
 def cmd_download(repo_override: str | None) -> int:
     manifest = load_manifest()
     repo_id = repo_override or manifest.get("hf_repo") or DEFAULT_HF_REPO
-    if repo_id == DEFAULT_HF_REPO:
+    if not repo_id or repo_id == UNSET_HF_REPO:
         print("Hata: Hugging Face depo adi ayarlanmamis.")
         print("  python scripts/manage-weights.py download --repo <kullanici/depo>")
         return 2
@@ -159,6 +161,44 @@ def cmd_download(repo_override: str | None) -> int:
     return 0
 
 
+def cmd_upload(repo_id: str | None, token: str | None, private: bool) -> int:
+    manifest = load_manifest()
+    repo_id = repo_id or manifest.get("hf_repo") or DEFAULT_HF_REPO
+    if not repo_id or repo_id == UNSET_HF_REPO:
+        print("Hata: Hugging Face depo adi gerekli.")
+        print("  python scripts/manage-weights.py upload --repo <kullanici/depo> [--token <hf_token>] [--private]")
+        return 2
+    try:
+        from huggingface_hub import HfApi
+    except ModuleNotFoundError:
+        print("huggingface_hub eksik: pip install huggingface_hub")
+        return 2
+    # Once tum dosyalar yerelde tam mi (eksikse hic yuklemeye baslamayalim).
+    for entry in manifest["files"]:
+        path = resolve_dest(entry["dest"])
+        if not path.exists() or path.stat().st_size != entry["bytes"]:
+            print(f"EKSIK/BOZUK yerel dosya: {entry['dest']} - yukleme iptal.")
+            return 1
+    api = HfApi(token=token)
+    api.create_repo(repo_id=repo_id, repo_type="model", private=private, exist_ok=True)
+    print(f"depo hazir: {repo_id} (private={private})")
+    for entry in manifest["files"]:
+        path = resolve_dest(entry["dest"])
+        print(f"yukle   {entry['dest']} -> {entry['repo_path']} ({entry['bytes']/1e6:.1f} MB)")
+        api.upload_file(
+            path_or_fileobj=str(path),
+            path_in_repo=entry["repo_path"],
+            repo_id=repo_id,
+            repo_type="model",
+        )
+    if manifest.get("hf_repo") != repo_id:
+        manifest["hf_repo"] = repo_id
+        MANIFEST_PATH.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"manifest guncellendi: hf_repo = {repo_id}")
+    print(f"\nTum agirliklar yuklendi. Indirme: python scripts/manage-weights.py download")
+    return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -167,6 +207,10 @@ def main() -> None:
     verify_parser.add_argument("--no-hash", action="store_true", help="sha256 kontrolunu atla (hizli)")
     download_parser = sub.add_parser("download")
     download_parser.add_argument("--repo", help="Hugging Face depo adi (kullanici/depo)")
+    upload_parser = sub.add_parser("upload")
+    upload_parser.add_argument("--repo", help="Hugging Face depo adi (kullanici/depo)")
+    upload_parser.add_argument("--token", help="HF write token (yoksa HF_TOKEN ortam degiskeni / kayitli login kullanilir)")
+    upload_parser.add_argument("--private", action="store_true", help="Depoyu private olustur")
     args = parser.parse_args()
     if args.command == "build":
         sys.exit(cmd_build())
@@ -174,6 +218,8 @@ def main() -> None:
         sys.exit(cmd_verify(check_hash=not args.no_hash))
     elif args.command == "download":
         sys.exit(cmd_download(args.repo))
+    elif args.command == "upload":
+        sys.exit(cmd_upload(args.repo, args.token, args.private))
 
 
 if __name__ == "__main__":

@@ -163,9 +163,19 @@
       "window_frames": 20,
       "cabin_height_ratio": 0.80,
       "min_keypoint_conf": 0.25,
-      "_note": "Telefon konusmasi el-kulak jesti ile tespit edilir (nesne dedektoru telefonu goremedigi/yuz capasi olmadigi durumlar icin). Kriter: ayni-taraf bilek<->kulak mesafesi kafa boyutuna gore <0.85, bilek kulaktan en fazla 1.0 kafa boyu asagida, VE bilek kulaga buruna oldugundan daha yakin (ear<=0.85*nose; el-agiz=sigara jestini ayirir). 14 gercek videoda grid dogrulama: F1=0.93 (R=0.88 P=1.00); tek kacirilan IMG_0194 (surucu 165 karede 2 kez gorunuyor)."
+      "_note": "Telefon konusmasi el-kulak jesti ile tespit edilir (nesne dedektoru telefonu goremedigi/yuz capasi olmadigi durumlar icin). Kriter: ayni-taraf bilek<->kulak mesafesi kafa boyutuna gore <0.85, bilek kulaktan en fazla 1.0 kafa boyu asagida, VE bilek kulaga buruna oldugundan daha yakin (ear<=0.85*nose; el-agiz=sigara jestini ayirir). Karar cok-kareli kanit penceresiyle (required_hits/window_frames) sertlestirilir; tek-kare jest gurultusu etiket uretmez."
     },
-    "_note": "YOLO-pose ile surucu jest tespiti. phone_call: el-kulak (konusma). Sigara icin poz (el-agiz) calismadi; sigara nesne dedektorunde kalir."
+    "smoking": {
+      "enabled": true,
+      "detector_threshold": 0.12,
+      "cig_threshold": 0.30,
+      "required_hits": 4,
+      "window_frames": 5,
+      "mouth_box_scale": 0.7,
+      "mouth_down_shift": 0.25,
+      "_note": "Sigara icin pose-burun keypoint'ine bagli DAR agiz ROI'sinde cigarette tespiti. Yuz capasina bagimli kaba ROI sigarayi kacirabiliyordu; dar ROI sigarayi imgsz'ye gore buyutur ve kulaktaki eli disladigi icin el-kulak (telefon) FP'lerini azaltir. cig_threshold=0.30 + required_hits=4 (pencere 5): ikincil sigara etiketi (telefon birincilken yanina eklenen) yalniz bu yuksek-precision pose yolundan surulur; ana nesne dedektorunun bir telefon-karesinde ates etmesi el-yuz FP'si kabul edilir ve etiket eklenmez. Esik 0.40'a cikarilirsa zayif gercek sigaralar kacar."
+    },
+    "_note": "YOLO-pose ile surucu jest tespiti. phone_call: el-kulak (konusma). smoking: pose-agiz ROI'sinde cigarette (yuz-capasi yoldan bagimsiz, ek sinyal olarak OR'lanir)."
   },
   "smoking_detector": {
     "model_family": "local_yolo",
@@ -175,7 +185,7 @@
     "required_hits": 3,
     "window_frames": 5,
     "roi_hold_frames": 2,
-    "_note": "precision-first: cigarette dedektoru bu kamerada gercek sigarayla yuksek-guvenli yanlis pozitifleri (el-yuz/telefon jesti) ayirt edemiyor (conf araliklari ortusuyor). Ayirici sinyal sureklilik: gercek sigara cok karede, FP gecici (1-2 kare). required_hits=3 gecici FP'leri eler (ozellikle dangerous videosu IMG_0191'in dangerous etiketini geri kazandirir); zayif/kisa gercek sigaralar kacabilir. Kesin cozum: cigarette dedektorunu bu sahnede fine-tune etmek."
+    "_note": "precision-first: cigarette dedektoru bu kamerada gercek sigarayla yuksek-guvenli yanlis pozitifleri (el-yuz/telefon jesti) ayirt edemiyor (conf araliklari ortusuyor). Ayirici sinyal sureklilik: gercek sigara cok karede, FP gecici (1-2 kare). required_hits=3 gecici FP'leri eler (boylece kisa cig-FP'siyle yanlislikla bastirilan dangerous_driving etiketi korunur); zayif/kisa gercek sigaralar kacabilir. Kesin cozum: cigarette dedektorunu bu sahnede fine-tune etmek."
   },
   "cabin_object_detector": {
     "model_path": "yolov8s-world.pt",

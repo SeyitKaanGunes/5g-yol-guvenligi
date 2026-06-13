@@ -300,6 +300,67 @@ class FakePoseHandDown:
         return [PosePerson(keypoints=kp, box=box, confidence=0.9)]
 
 
+class FakeLowThreshCigDetector:
+    """Returns a cigarette box at a fixed confidence inside any ROI."""
+
+    def __init__(self, confidence: float = 0.5) -> None:
+        self.confidence = confidence
+
+    def predict_roi(self, _frame, roi_bbox):  # noqa: ANN001
+        if roi_bbox is None:
+            return []
+        return [
+            ObjectDetectionResult(
+                label="cigarette",
+                confidence=self.confidence,
+                bbox=BoundingBox(
+                    x_min=roi_bbox.x_min,
+                    y_min=roi_bbox.y_min,
+                    x_max=min(roi_bbox.x_max, roi_bbox.x_min + 6),
+                    y_max=min(roi_bbox.y_max, roi_bbox.y_min + 6),
+                ),
+            )
+        ]
+
+
+def _pose_person_with_nose():
+    kp = np.zeros((17, 3), dtype=float)
+    kp[3] = [170.0, 100.0, 0.9]   # left ear
+    kp[4] = [205.0, 100.0, 0.9]   # right ear
+    kp[0] = [188.0, 108.0, 0.9]   # nose
+    return PosePerson(keypoints=kp, box=BoundingBox(x_min=150, y_min=80, x_max=240, y_max=300), confidence=0.9)
+
+
+def test_smoking_pose_mouth_detects_and_accumulates() -> None:
+    pipeline = _build_pipeline(
+        pose_estimator=FakePoseHandToEar(),
+        pose_cig_detector=FakeLowThreshCigDetector(0.5),
+        pose_smoking_settings={"cig_threshold": 0.25, "required_hits": 2, "window_frames": 5},
+    )
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    driver = _pose_person_with_nose()
+    assert pipeline._smoking_gesture_from_driver(driver, frame) is True
+    assert pipeline._update_smoking_pose_evidence("1", True) is False
+    assert pipeline._update_smoking_pose_evidence("1", True) is True
+
+
+def test_smoking_pose_below_threshold_no_hit() -> None:
+    pipeline = _build_pipeline(
+        pose_estimator=FakePoseHandToEar(),
+        pose_cig_detector=FakeLowThreshCigDetector(0.18),
+        pose_smoking_settings={"cig_threshold": 0.25, "required_hits": 2, "window_frames": 5},
+    )
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    assert pipeline._smoking_gesture_from_driver(_pose_person_with_nose(), frame) is False
+
+
+def test_smoking_pose_disabled_without_detector() -> None:
+    pipeline = _build_pipeline()
+    assert pipeline.pose_smoking_enabled is False
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    assert pipeline._smoking_gesture_from_driver(_pose_person_with_nose(), frame) is False
+
+
 class FakeEdgeExitVehicleDetector:
     def __init__(self) -> None:
         self.index = 0
@@ -779,6 +840,33 @@ def test_offline_pipeline_marks_dangerous_driving_from_speed_plus_distraction() 
         supporting_objects=[],
     )
     assert "dangerous_driving" in labels_with_speed_risk
+
+
+def test_build_derived_labels_emits_phone_and_smoking_together() -> None:
+    pipeline = _build_pipeline()
+    # phone_call is the single primary behavior chosen by _final_behavior, but
+    # smoking was independently confirmed (pose mouth-ROI cigarette); both must
+    # land in derived_labels because the two violations can co-occur.
+    labels = pipeline._build_derived_labels(
+        behavior_label="phone_call",
+        face_orientation_label=None,
+        fatigue_metrics=None,
+        kinematic_metrics=None,
+        supporting_objects=[],
+        also_smoking=True,
+    )
+    assert "phone_call" in labels
+    assert "smoking" in labels
+
+    # without the flag only the single primary behavior is present
+    labels_phone_only = pipeline._build_derived_labels(
+        behavior_label="phone_call",
+        face_orientation_label=None,
+        fatigue_metrics=None,
+        kinematic_metrics=None,
+        supporting_objects=[],
+    )
+    assert labels_phone_only == ["phone_call"]
 
 
 def test_offline_pipeline_stays_normal_without_cigarette(tmp_path: Path) -> None:
