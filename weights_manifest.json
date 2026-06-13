@@ -32,6 +32,12 @@
       "sha256": "401cea9ab23ad19246ff7744859816bc599f350e93c9dd30367b6f0a0745d0b7"
     },
     {
+      "dest": "artifacts/models/pose/yolo11n-pose.pt",
+      "repo_path": "weights/artifacts/models/pose/yolo11n-pose.pt",
+      "bytes": 6255593,
+      "sha256": "869e83fcdffdc7371fa4e34cd8e51c838cc729571d1635e5141e3075e9319dc0"
+    },
+    {
       "dest": "artifacts/models/cigarette_detector/local/cigarette_full_clean_gpu_best.pt",
       "repo_path": "weights/artifacts/models/cigarette_detector/local/cigarette_full_clean_gpu_best.pt",
       "bytes": 22518442,

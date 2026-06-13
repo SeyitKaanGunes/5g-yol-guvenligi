@@ -32,6 +32,7 @@ REQUIRED_FILES = [
     "artifacts/models/plate_detector/ready/license_plate_yolov8n.pt",
     "artifacts/models/driver_anchor/insightface/models/buffalo_l/det_10g.onnx",
     "artifacts/models/phone_detector/ultralytics/yolo26m.pt",
+    "artifacts/models/pose/yolo11n-pose.pt",
     "artifacts/models/cigarette_detector/local/cigarette_full_clean_gpu_best.pt",
     "artifacts/models/fatigue/mediapipe/face_landmarker.task",
     "artifacts/models/ocr/paddle/ch_PP-OCRv5_server_det.onnx",

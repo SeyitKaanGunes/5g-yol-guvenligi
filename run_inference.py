@@ -66,7 +66,6 @@ def preflight(config_path: Path) -> list[str]:
         ("mediapipe", "pip install -r requirements-deliverable.txt"),
         ("sixdrepnet", "pip install -r requirements-deliverable.txt"),
         ("onnx_ocr", "pip install -r requirements-deliverable.txt (paket adi: onnx_paddleocr)"),
-        ("globustvp", "pip install ./third_party/GlobustVP"),
     ]:
         try:
             spec = importlib.util.find_spec(module)
@@ -135,8 +134,12 @@ def main() -> None:
     parser.add_argument(
         "--calibration",
         choices=["blocking", "async", "none"],
-        default="blocking",
-        help="Sahne kalibrasyonu modu: blocking=once kalibre et (offline dosya icin onerilen), async=canli akis modu",
+        default="none",
+        help=(
+            "Sahne kalibrasyonu modu. Varsayilan 'none': hiz yalnizca plaka-metrik "
+            "yontemiyle olculur (kamera-bagimsiz, fail-closed); vanishing-point/serit "
+            "kalibrasyonu calismaz. blocking=VP sahne kalibrasyonu (eski), async=canli akis."
+        ),
     )
     parser.add_argument("--skip-preflight", action="store_true", help="Agirlik/bagimlilik on kontrolunu atla")
     args = parser.parse_args()

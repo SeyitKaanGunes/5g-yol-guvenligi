@@ -6,7 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from pipeline.runtime.components import BehaviorResult, FaceAnchorResult, FaceFatigueResult, FaceOrientationResult, ObjectDetectionResult, OCRResult
+from pipeline.runtime.components import BehaviorResult, FaceAnchorResult, FaceFatigueResult, FaceOrientationResult, ObjectDetectionResult, OCRResult, PosePerson
 import pipeline.runtime.offline_runner as offline_runner
 from pipeline.runtime.offline_runner import OfflinePipeline, RuntimeModelCache, run_live_replay_pipeline, run_offline_pipeline, write_annotated_video
 from pipeline.runtime.qod import QodScorer
@@ -224,6 +224,80 @@ class FakeJumpingFaceAnchorModel:
             ]
         self.index += 1
         return [FaceAnchorResult(bbox=bbox, confidence=0.9) for bbox in boxes]
+
+
+class FakeFadingFaceAnchorModel:
+    """First call: confident face; later calls: same face at low confidence."""
+
+    def __init__(self) -> None:
+        self.index = 0
+
+    def detect_roi(self, _frame, roi_bbox):  # noqa: ANN001
+        if roi_bbox is None:
+            return []
+        width = roi_bbox.x_max - roi_bbox.x_min
+        confidence = 0.9 if self.index == 0 else 0.30
+        self.index += 1
+        return [
+            FaceAnchorResult(
+                bbox=BoundingBox(
+                    x_min=roi_bbox.x_min + int(width * 0.62),
+                    y_min=roi_bbox.y_min + 12,
+                    x_max=min(roi_bbox.x_max, roi_bbox.x_min + int(width * 0.82)),
+                    y_max=min(roi_bbox.y_max, roi_bbox.y_min + 52),
+                ),
+                confidence=confidence,
+            )
+        ]
+
+
+class FakeExitContinuityFaceAnchorModel:
+    """First call: face right of center; second call: face shifted left (exit)."""
+
+    def __init__(self) -> None:
+        self.index = 0
+
+    def detect_roi(self, _frame, roi_bbox):  # noqa: ANN001
+        if roi_bbox is None:
+            return []
+        boxes = [
+            BoundingBox(x_min=502, y_min=105, x_max=539, y_max=145),
+            BoundingBox(x_min=470, y_min=105, x_max=505, y_max=145),
+        ]
+        bbox = boxes[min(self.index, 1)]
+        self.index += 1
+        return [FaceAnchorResult(bbox=bbox, confidence=0.9)]
+
+
+def _pose_keypoints(*, wrist_xy, ear_xy=(205.0, 100.0), ear2_xy=(170.0, 100.0)):
+    """Build COCO-17 keypoints with right ear/wrist set, others low confidence."""
+    kp = np.zeros((17, 3), dtype=float)
+    kp[3] = [ear2_xy[0], ear2_xy[1], 0.9]   # left ear
+    kp[4] = [ear_xy[0], ear_xy[1], 0.9]     # right ear
+    kp[10] = [wrist_xy[0], wrist_xy[1], 0.9]  # right wrist
+    return kp
+
+
+class FakePoseHandToEar:
+    """Right wrist next to the right ear -> a calling gesture."""
+
+    def predict_roi(self, _frame, roi_bbox):  # noqa: ANN001
+        if roi_bbox is None:
+            return []
+        kp = _pose_keypoints(wrist_xy=(208.0, 112.0))
+        box = BoundingBox(x_min=150, y_min=80, x_max=240, y_max=300)
+        return [PosePerson(keypoints=kp, box=box, confidence=0.9)]
+
+
+class FakePoseHandDown:
+    """Right wrist far below the ear (lap) -> not a calling gesture."""
+
+    def predict_roi(self, _frame, roi_bbox):  # noqa: ANN001
+        if roi_bbox is None:
+            return []
+        kp = _pose_keypoints(wrist_xy=(205.0, 260.0))
+        box = BoundingBox(x_min=150, y_min=80, x_max=240, y_max=300)
+        return [PosePerson(keypoints=kp, box=box, confidence=0.9)]
 
 
 class FakeEdgeExitVehicleDetector:
@@ -797,6 +871,84 @@ def test_offline_pipeline_keeps_face_near_edge_when_iou_gate_would_reject_all() 
     assert second_roi is not None
     assert second_face is not None
     assert "driver_face_edge_iou_fallback" in tags
+
+
+def test_phone_pose_gesture_detects_hand_to_ear_and_accumulates() -> None:
+    pipeline = _build_pipeline(
+        pose_estimator=FakePoseHandToEar(),
+        pose_phone_settings={
+            "wrist_ear_ratio": 0.85,
+            "raised_margin": 1.0,
+            "same_side_only": True,
+            "required_hits": 2,
+            "window_frames": 12,
+        },
+    )
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    vehicle_bbox = BoundingBox(x_min=120, y_min=70, x_max=320, y_max=320)
+    hit = pipeline._phone_pose_hit(frame, vehicle_bbox, None)
+    assert hit is True
+    assert pipeline._update_phone_pose_evidence("1", hit) is False  # 1 hit < required 2
+    assert pipeline._update_phone_pose_evidence("1", pipeline._phone_pose_hit(frame, vehicle_bbox, None)) is True
+
+
+def test_phone_pose_gesture_ignores_hand_down() -> None:
+    pipeline = _build_pipeline(
+        pose_estimator=FakePoseHandDown(),
+        pose_phone_settings={"wrist_ear_ratio": 0.85, "raised_margin": 1.0, "same_side_only": True},
+    )
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    vehicle_bbox = BoundingBox(x_min=120, y_min=70, x_max=320, y_max=320)
+    assert pipeline._phone_pose_hit(frame, vehicle_bbox, None) is False
+
+
+def test_phone_pose_disabled_without_estimator() -> None:
+    pipeline = _build_pipeline()
+    assert pipeline.pose_phone_enabled is False
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    vehicle_bbox = BoundingBox(x_min=120, y_min=70, x_max=320, y_max=320)
+    assert pipeline._phone_pose_hit(frame, vehicle_bbox, None) is False
+
+
+def test_offline_pipeline_rescues_low_confidence_face_with_continuity() -> None:
+    pipeline = _build_pipeline(face_anchor_model=FakeFadingFaceAnchorModel())
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    vehicle_bbox = BoundingBox(x_min=120, y_min=90, x_max=320, y_max=270)
+    first_roi, first_face, _conf, _tags, _ratio = pipeline._resolve_driver_anchor("1", frame, vehicle_bbox)
+    assert first_roi is not None
+    assert first_face is not None
+    second_roi, second_face, second_conf, tags, _ratio2 = pipeline._resolve_driver_anchor("1", frame, vehicle_bbox)
+    assert second_roi is not None
+    assert second_face is not None
+    assert second_conf == 0.30
+    assert "driver_face_rescued_low_confidence" in tags
+
+
+def test_offline_pipeline_skips_rescue_without_previous_face() -> None:
+    pipeline = _build_pipeline(face_anchor_model=FakeFadingFaceAnchorModel())
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    vehicle_bbox = BoundingBox(x_min=120, y_min=90, x_max=320, y_max=270)
+    pipeline.face_anchor_model.index = 1
+    roi, face, _conf, tags, _ratio = pipeline._resolve_driver_anchor("1", frame, vehicle_bbox)
+    assert roi is None
+    assert face is None
+    assert "driver_face_rescued_low_confidence" not in tags
+
+
+def test_offline_pipeline_keeps_single_face_via_edge_continuity() -> None:
+    pipeline = _build_pipeline(face_anchor_model=FakeExitContinuityFaceAnchorModel())
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    first_roi, first_face, _conf, _tags, _ratio = pipeline._resolve_driver_anchor(
+        "1", frame, BoundingBox(x_min=380, y_min=90, x_max=580, y_max=270)
+    )
+    assert first_roi is not None
+    assert first_face is not None
+    second_roi, second_face, _conf2, tags, _ratio2 = pipeline._resolve_driver_anchor(
+        "1", frame, BoundingBox(x_min=440, y_min=90, x_max=640, y_max=270)
+    )
+    assert second_roi is not None
+    assert second_face is not None
+    assert "driver_face_selected_edge_continuity" in tags
 
 
 def test_offline_pipeline_anchor_validity_trusts_confident_face_on_low_visibility() -> None:
