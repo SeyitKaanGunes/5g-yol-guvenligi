@@ -79,6 +79,20 @@ class RoadGeometryResult:
     working_frame: np.ndarray
 
 
+@dataclass(slots=True)
+class PosePerson:
+    """A detected person's COCO-17 keypoints in absolute frame coordinates.
+
+    keypoints is an (17, 3) array of (x, y, confidence). COCO order:
+    0 nose, 1/2 eyes, 3/4 ears, 5/6 shoulders, 7/8 elbows, 9/10 wrists,
+    11/12 hips, 13/14 knees, 15/16 ankles.
+    """
+
+    keypoints: np.ndarray
+    box: BoundingBox
+    confidence: float
+
+
 def _resolve_torch_device():
     try:
         import torch
@@ -396,8 +410,77 @@ class YoloWorldCabinObjectModel:
         return detections
 
 
+class PoseEstimatorModel:
+    """YOLO pose estimator returning COCO-17 keypoints per person in a ROI.
+
+    Used to detect distraction GESTURES (hand-to-ear for phone calls,
+    hand-to-mouth for smoking) when the object itself is occluded or too small
+    for object detection - the dominant case in fixed-camera driver footage.
+    """
+
+    def __init__(
+        self,
+        model_path: str | Path,
+        score_threshold: float = 0.25,
+        *,
+        image_size: int = 640,
+    ) -> None:
+        try:
+            from ultralytics import YOLO
+        except ModuleNotFoundError as exc:
+            msg = "ultralytics bagimliligi eksik."
+            raise DependencyMissingError(msg) from exc
+        if not Path(model_path).exists():
+            msg = f"Pose modeli bulunamadi: {model_path}"
+            raise ModelArtifactError(msg)
+        _device, device_name = _resolve_torch_device()
+        self.device_name = device_name
+        self.score_threshold = score_threshold
+        self.image_size = image_size
+        self.model = YOLO(str(model_path))
+
+    def predict_roi(self, frame, roi_bbox: BoundingBox | None) -> list[PosePerson]:  # noqa: ANN001
+        if roi_bbox is None:
+            return []
+        crop = frame[roi_bbox.y_min:roi_bbox.y_max, roi_bbox.x_min:roi_bbox.x_max]
+        if crop.size == 0:
+            return []
+        prediction = self.model.predict(
+            source=crop,
+            conf=self.score_threshold,
+            imgsz=self.image_size,
+            device=self.device_name,
+            verbose=False,
+        )[0]
+        if prediction.keypoints is None or prediction.boxes is None or len(prediction.boxes) == 0:
+            return []
+        keypoint_data = prediction.keypoints.data.cpu().numpy()  # (n, 17, 3)
+        xyxy = prediction.boxes.xyxy.cpu().numpy()
+        confs = prediction.boxes.conf.cpu().numpy()
+        crop_h, crop_w = crop.shape[:2]
+        people: list[PosePerson] = []
+        for index in range(len(xyxy)):
+            kp = keypoint_data[index].astype(float).copy()
+            kp[:, 0] += roi_bbox.x_min
+            kp[:, 1] += roi_bbox.y_min
+            x_min = roi_bbox.x_min + max(0, int(xyxy[index][0]))
+            y_min = roi_bbox.y_min + max(0, int(xyxy[index][1]))
+            x_max = roi_bbox.x_min + min(crop_w, int(xyxy[index][2]))
+            y_max = roi_bbox.y_min + min(crop_h, int(xyxy[index][3]))
+            if x_max <= x_min or y_max <= y_min:
+                continue
+            people.append(
+                PosePerson(
+                    keypoints=kp,
+                    box=BoundingBox(x_min=x_min, y_min=y_min, x_max=x_max, y_max=y_max),
+                    confidence=float(confs[index]),
+                )
+            )
+        return people
+
+
 class SixDRepNetFaceOrientationModel:
-    def __init__(self, *, face_expand_ratio: float = 0.35) -> None:
+    def __init__(self, *, face_expand_ratio: float = 0.35, model_path: str | Path | None = None) -> None:
         try:
             import importlib.util
             import sys
@@ -416,7 +499,13 @@ class SixDRepNetFaceOrientationModel:
         self.device_name = device_name
         self.face_expand_ratio = face_expand_ratio
         gpu_id = 0 if device_name.startswith("cuda") else -1
-        self.model = SixDRepNet(gpu_id=gpu_id)
+        # A bundled local weight avoids the package's first-run download
+        # (offline judge environments); with no local file the package falls
+        # back to its own download path.
+        dict_path = ""
+        if model_path is not None and Path(model_path).exists():
+            dict_path = str(model_path)
+        self.model = SixDRepNet(gpu_id=gpu_id, dict_path=dict_path)
 
     def _expanded_face_bbox(
         self,

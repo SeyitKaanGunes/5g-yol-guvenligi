@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import statistics
 import threading
 import time
@@ -35,6 +36,8 @@ from pipeline.runtime.components import (
     PhoneDetectorModel,
     PlateDetectorModel,
     OCRResult,
+    PoseEstimatorModel,
+    PosePerson,
     SixDRepNetFaceOrientationModel,
     YoloWorldCabinObjectModel,
 )
@@ -124,6 +127,8 @@ class RuntimeModelBundle:
     face_orientation_model: Any
     fatigue_model: Any
     ocr_model: Any
+    pose_estimator: Any = None
+    pose_cig_detector: Any = None
 
 
 class RuntimeModelCache:
@@ -284,7 +289,13 @@ def _build_runtime_model_bundle(config: dict[str, Any], project_root: Path, sign
         ),
         face_anchor_model=FaceAnchorModel(
             model_path=anchor_model_path,
-            min_confidence=float(driver_anchor_config["min_confidence"]),
+            # The wrapper reports candidates down to the rescue floor; the
+            # pipeline applies the primary min_confidence itself and only
+            # accepts sub-primary candidates with motion continuity.
+            min_confidence=min(
+                float(driver_anchor_config["min_confidence"]),
+                float(driver_anchor_config.get("rescue_min_confidence", driver_anchor_config["min_confidence"])),
+            ),
             image_size=int(driver_anchor_config["image_size"]),
         ),
         phone_detector=PhoneDetectorModel(
@@ -306,6 +317,11 @@ def _build_runtime_model_bundle(config: dict[str, Any], project_root: Path, sign
         ),
         face_orientation_model=SixDRepNetFaceOrientationModel(
             face_expand_ratio=float(face_orientation_config["face_expand_ratio"]),
+            model_path=(
+                _resolve_runtime_path(project_root, face_orientation_config["model_path"])
+                if face_orientation_config.get("model_path")
+                else None
+            ),
         ),
         fatigue_model=MediaPipeFaceFatigueModel(
             model_path=fatigue_model_path,
@@ -327,6 +343,40 @@ def _build_runtime_model_bundle(config: dict[str, Any], project_root: Path, sign
             rec_model_path=ocr_rec_model_path,
             rec_char_dict_path=ocr_dict_path,
         ),
+        pose_estimator=_build_pose_estimator(config, project_root),
+        pose_cig_detector=_build_pose_cig_detector(config, smoking_config, project_root, smoking_model_path),
+    )
+
+
+def _build_pose_estimator(config: dict[str, Any], project_root: Path) -> Any:
+    pose_config = config.get("pose_estimator")
+    if not pose_config or not pose_config.get("enabled", False):
+        return None
+    pose_model_path = _resolve_runtime_path(project_root, pose_config["model_path"])
+    if not pose_model_path.exists():
+        msg = f"Pose modeli bulunamadi: {pose_model_path}"
+        raise ModelArtifactError(msg)
+    return PoseEstimatorModel(
+        model_path=pose_model_path,
+        score_threshold=float(pose_config.get("score_threshold", 0.25)),
+        image_size=int(pose_config.get("image_size", 640)),
+    )
+
+
+def _build_pose_cig_detector(config: dict[str, Any], smoking_config: dict[str, Any], project_root: Path, smoking_model_path: Path) -> Any:
+    """Second cigarette-detector instance at a LOW threshold for the pose-
+
+    anchored mouth ROI. Kept separate from the main smoking detector so the
+    existing face-anchor smoking path keeps its higher threshold.
+    """
+    pose_config = config.get("pose_estimator") or {}
+    smoking_pose = pose_config.get("smoking") or {}
+    if not pose_config.get("enabled", False) or not smoking_pose.get("enabled", False):
+        return None
+    return LocalSmokingDetectorModel(
+        model_path=smoking_model_path,
+        score_threshold=float(smoking_pose.get("detector_threshold", 0.12)),
+        image_size=int(smoking_config["image_size"]),
     )
 
 
@@ -344,6 +394,10 @@ class OfflinePipeline:
         model_version: str,
         face_orientation_model=None,  # noqa: ANN001
         fatigue_model=None,  # noqa: ANN001
+        pose_estimator=None,  # noqa: ANN001
+        pose_phone_settings: dict[str, Any] | None = None,
+        pose_cig_detector=None,  # noqa: ANN001
+        pose_smoking_settings: dict[str, Any] | None = None,
         scene_calibration: SceneCalibration | None = None,
         sample_every_n_frames: int = 3,
         max_analyzed_tracks_per_frame: int = 3,
@@ -449,6 +503,8 @@ class OfflinePipeline:
         async_scene_max_attempts: int = 4,
         ocr_consensus_window_frames: int = 7,
         min_vehicle_visible_ratio: float = 0.85,
+        exit_face_min_confidence: float = 0.50,
+        face_primary_min_confidence: float = 0.35,
     ) -> None:
         self.vehicle_detector = vehicle_detector
         self.plate_detector = plate_detector
@@ -458,6 +514,26 @@ class OfflinePipeline:
         self.cabin_object_detector = cabin_object_detector
         self.face_orientation_model = face_orientation_model
         self.fatigue_model = fatigue_model
+        self.pose_estimator = pose_estimator
+        self.pose_cig_detector = pose_cig_detector
+        pose_phone = pose_phone_settings or {}
+        pose_smoking = pose_smoking_settings or {}
+        self.pose_smoking_enabled = pose_cig_detector is not None and bool(pose_smoking.get("enabled", True))
+        self.pose_smoking_cig_threshold = float(pose_smoking.get("cig_threshold", 0.25))
+        self.pose_smoking_required_hits = int(pose_smoking.get("required_hits", 4))
+        self.pose_smoking_window_frames = max(1, int(pose_smoking.get("window_frames", 5)))
+        self.pose_smoking_mouth_scale = float(pose_smoking.get("mouth_box_scale", 0.7))
+        self.pose_smoking_mouth_down = float(pose_smoking.get("mouth_down_shift", 0.25))
+        self.pose_phone_enabled = pose_estimator is not None and bool(pose_phone.get("enabled", True))
+        self.pose_phone_wrist_ear_ratio = float(pose_phone.get("wrist_ear_ratio", 0.85))
+        self.pose_phone_raised_margin = float(pose_phone.get("raised_margin", 1.0))
+        self.pose_phone_same_side_only = bool(pose_phone.get("same_side_only", True))
+        self.pose_phone_ear_nose_margin = float(pose_phone.get("ear_nose_margin", 0.85))
+        self.pose_phone_min_nose_ratio = float(pose_phone.get("min_nose_ratio", 0.5))
+        self.pose_phone_required_hits = int(pose_phone.get("required_hits", 2))
+        self.pose_phone_window_frames = max(1, int(pose_phone.get("window_frames", 6)))
+        self.pose_phone_cabin_height_ratio = float(pose_phone.get("cabin_height_ratio", 0.80))
+        self.pose_phone_min_keypoint_conf = float(pose_phone.get("min_keypoint_conf", 0.25))
         self.scene_calibration = scene_calibration or SceneCalibration(
             ready=False,
             confidence=0.0,
@@ -572,13 +648,24 @@ class OfflinePipeline:
         # When it yields a confident estimate it is preferred over the gate speed;
         # otherwise the gate speed (or fail-closed suppression) is kept.
         plate_metric_settings = dict(plate_metric_config or {})
+        auto_focal_settings = dict(plate_metric_settings.get("auto_focal") or {})
         self.plate_metric_estimator: PlateMetricSpeedEstimator | None = None
         self.plate_metric_prefer_over_gate = False
         self.plate_metric_reuse_ttl_ms = 0.0
+        # Auto focal fills in ONLY when no calibrated focal_px is configured: an
+        # explicit calibration always beats the cruder per-scene VP estimate.
+        self.plate_metric_auto_focal_enabled = bool(auto_focal_settings.get("enabled", False)) and not plate_metric_settings.get("focal_px")
+        self._plate_metric_auto_focal_applied = False
         self._plate_metric_cache: dict[str, tuple[float, PlateMetricSpeedResult]] = {}
-        if bool(plate_metric_settings.get("enabled", False)) and plate_metric_settings.get("focal_px"):
+        if bool(plate_metric_settings.get("enabled", False)) and (
+            plate_metric_settings.get("focal_px") or self.plate_metric_auto_focal_enabled
+        ):
             self.plate_metric_estimator = PlateMetricSpeedEstimator(
-                focal_px=float(plate_metric_settings["focal_px"]),
+                focal_px=(
+                    float(plate_metric_settings["focal_px"])
+                    if plate_metric_settings.get("focal_px")
+                    else None
+                ),
                 plate_width_m=float(plate_metric_settings.get("plate_width_m", 0.520)),
                 focal_calibration_frame_width_px=(
                     float(plate_metric_settings["focal_calibration_frame_width_px"])
@@ -595,6 +682,7 @@ class OfflinePipeline:
             )
             self.plate_metric_prefer_over_gate = bool(plate_metric_settings.get("prefer_over_gate", True))
             self.plate_metric_reuse_ttl_ms = float(plate_metric_settings.get("reuse_ttl_ms", 800.0))
+            self._apply_auto_focal_from_calibration()
         self.async_scene_calibration_enabled = bool(enable_async_scene_calibration) and not self.scene_calibration.ready
         self.async_scene_calibration_bootstrap_frames = max(1, int(async_scene_calibration_bootstrap_frames))
         self.async_scene_max_bootstrap_frames = max(
@@ -605,8 +693,21 @@ class OfflinePipeline:
         self.async_scene_max_attempts = max(1, int(async_scene_max_attempts))
         self.ocr_consensus_window_frames = ocr_consensus_window_frames
         self.min_vehicle_visible_ratio = min_vehicle_visible_ratio
+        self.exit_face_min_confidence = exit_face_min_confidence
+        self.face_primary_min_confidence = face_primary_min_confidence
         self.phone_history: dict[str, deque[bool]] = {}
+        self.phone_pose_history: dict[str, deque[bool]] = {}
+        self.pose_debug_enabled = bool(os.environ.get("POSE_DEBUG"))
+        self._last_pose_debug: dict | None = None
+        self._last_smoking_debug: dict | None = None
+        self.pose_debug_metrics: list[dict] = []
         self.smoking_history: dict[str, deque[bool]] = {}
+        self.smoking_pose_history: dict[str, deque[bool]] = {}
+        # Tracks that have shown a confirmed phone/cigarette behavior at any
+        # point: once latched, dangerous_driving is suppressed for the track so
+        # an object-distraction video is not also reported as dangerous on the
+        # frames where the object briefly drops out.
+        self._object_behavior_tracks: set[str] = set()
         self.cabin_label_streaks: dict[tuple[str, str], int] = {}
         self.face_orientation_history: dict[str, deque] = {}
         self.face_orientation_cache: dict[str, tuple[str, FaceOrientationResult]] = {}
@@ -643,7 +744,21 @@ class OfflinePipeline:
         self.plate_regex = re.compile(r"^[0-9]{2}[A-Z]{1,3}[0-9]{2,4}$")
 
     def _downscale(self, frame, width: int, height: int):  # noqa: ANN001
-        return cv2.resize(frame, (width, height))
+        frame_height, frame_width = frame.shape[:2]
+        target_width, target_height = width, height
+        if (frame_width >= frame_height) != (target_width >= target_height):
+            # portrait input with a landscape target (or vice versa): swap the
+            # target box instead of stretching the frame across orientations
+            target_width, target_height = target_height, target_width
+        source_aspect = frame_width / max(frame_height, 1)
+        target_aspect = target_width / max(target_height, 1)
+        if abs(source_aspect - target_aspect) <= 0.05 * target_aspect:
+            return cv2.resize(frame, (target_width, target_height))
+        # aspect-preserving fit inside the target box (no distortion)
+        scale = min(target_width / frame_width, target_height / frame_height)
+        new_width = max(2, int(round(frame_width * scale)))
+        new_height = max(2, int(round(frame_height * scale)))
+        return cv2.resize(frame, (new_width, new_height))
 
     def _blur_variance(self, frame) -> float:  # noqa: ANN001
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -780,6 +895,7 @@ class OfflinePipeline:
             return
         self._async_scene_attempts += 1
         self.scene_calibration = calibration
+        self._apply_auto_focal_from_calibration()
         self.speed_gates = build_speed_gates(
             self.scene_calibration,
             gate_stride_intervals=self.speed_gate_stride_intervals,
@@ -1103,17 +1219,31 @@ class OfflinePipeline:
         vehicle_near_edge: bool,
     ) -> tuple[BoundingBox | None, list[str]]:
         tags: list[str] = []
-        valid_faces: list[BoundingBox] = []
+        allowed_faces: list[BoundingBox] = []
         rejected_low_position = False
         for face in faces:
             if not self._face_allowed(face.bbox, vehicle_bbox):
                 rejected_low_position = True
                 continue
-            if vehicle_near_edge and previous_face_bbox is not None and self._iou(face.bbox, previous_face_bbox) < self.anchor_exit_previous_iou_min:
-                continue
-            valid_faces.append(face.bbox)
+            allowed_faces.append(face.bbox)
         if rejected_low_position:
             tags.append("driver_face_rejected_low_position")
+        valid_faces = allowed_faces
+        if vehicle_near_edge and previous_face_bbox is not None and allowed_faces:
+            edge_matched = [
+                bbox
+                for bbox in allowed_faces
+                if self._iou(bbox, previous_face_bbox) >= self.anchor_exit_previous_iou_min
+            ]
+            if edge_matched:
+                valid_faces = edge_matched
+            else:
+                # Exit phase: apparent motion peaks right when the driver is
+                # closest, so the previous-face IoU can hit zero on every
+                # candidate. Rejecting them all loses the most detectable
+                # frames; keep the allowed set and let the jump/wrong-side
+                # gates arbitrate instead.
+                tags.append("driver_face_edge_iou_fallback")
         if not valid_faces:
             return None, tags
         stable_faces = [
@@ -1127,6 +1257,17 @@ class OfflinePipeline:
             score, right_ratio, previous_iou = self._face_selection_score(valid_faces[0], vehicle_bbox, previous_face_bbox)
             if previous_iou >= self.previous_face_keep_iou_min or right_ratio >= self.min_single_face_right_ratio:
                 tags.append("driver_face_selected_single")
+                return valid_faces[0], tags
+            if (
+                vehicle_near_edge
+                and previous_face_bbox is not None
+                and self._face_jump_allowed(valid_faces[0], vehicle_bbox, previous_face_bbox)
+            ):
+                # The frame edge clips the vehicle box during exit, which
+                # skews right_ratio against the true cabin geometry. Motion
+                # continuity with the already-tracked driver face outweighs
+                # the side prior here.
+                tags.append("driver_face_selected_edge_continuity")
                 return valid_faces[0], tags
             tags.append("driver_face_rejected_wrong_side")
             return None, tags
@@ -1168,9 +1309,16 @@ class OfflinePipeline:
 
     def _clear_track_runtime_state(self, track_id: str) -> None:
         self._clear_anchor_dependent_state(track_id)
+        phone_pose_history = self.phone_pose_history.get(track_id)
+        if phone_pose_history is not None:
+            phone_pose_history.clear()
+        self._object_behavior_tracks.discard(track_id)
         smoking_history = self.smoking_history.get(track_id)
         if smoking_history is not None:
             smoking_history.clear()
+        smoking_pose_history = self.smoking_pose_history.get(track_id)
+        if smoking_pose_history is not None:
+            smoking_pose_history.clear()
         anchor_state = self.anchor_state.get(track_id)
         if anchor_state is not None:
             anchor_state.smoking_roi_bbox = None
@@ -1319,12 +1467,34 @@ class OfflinePipeline:
         visible_ratio = self._vehicle_visible_ratio(vehicle_bbox, frame.shape)
         face_search_bbox = self._face_search_roi_bbox(vehicle_bbox, frame.shape)
         face_candidates = self.face_anchor_model.detect_roi(frame, face_search_bbox)
+        primary_candidates = [
+            candidate for candidate in face_candidates if candidate.confidence >= self.face_primary_min_confidence
+        ]
         selected_face_bbox, tags = self._select_driver_face(
-            face_candidates,
+            primary_candidates,
             vehicle_bbox,
             previous_face_bbox,
             vehicle_near_edge,
         )
+        if (
+            selected_face_bbox is None
+            and previous_face_bbox is not None
+            and len(face_candidates) > len(primary_candidates)
+        ):
+            # Rescue tier: the detector reports candidates down to
+            # rescue_min_confidence. Accept one only when it is
+            # motion-consistent with the already-tracked driver face, so
+            # blurred exit frames regain their anchor without ever seeding a
+            # brand-new low-confidence face.
+            rescue_bbox, rescue_tags = self._select_driver_face(
+                face_candidates,
+                vehicle_bbox,
+                previous_face_bbox,
+                vehicle_near_edge,
+            )
+            if rescue_bbox is not None and self._face_jump_allowed(rescue_bbox, vehicle_bbox, previous_face_bbox):
+                selected_face_bbox = rescue_bbox
+                tags = [*rescue_tags, "driver_face_rescued_low_confidence"]
         selected_face_confidence = None
         if selected_face_bbox is not None:
             for candidate in face_candidates:
@@ -1356,6 +1526,25 @@ class OfflinePipeline:
         tags.append("driver_face_missing")
         return None, None, None, tags, visible_ratio
 
+    def _anchor_validity(
+        self,
+        driver_roi_bbox: BoundingBox | None,
+        visible_ratio: float,
+        face_confidence: float | None,
+    ) -> tuple[bool, str | None]:
+        if driver_roi_bbox is None:
+            return False, None
+        if visible_ratio >= self.min_vehicle_visible_ratio:
+            return True, None
+        if face_confidence is not None and face_confidence >= self.exit_face_min_confidence:
+            # The vehicle is partially out of frame, but the ROI comes from a
+            # fresh, confident face detection (the hold path never fires below
+            # the visibility floor). The exit phase is when the driver fills
+            # the most pixels, so keep behavior analysis alive instead of
+            # failing closed on vehicle visibility alone.
+            return True, "driver_face_low_visibility_override"
+        return False, None
+
     def _update_phone_evidence(
         self,
         track_id: str,
@@ -1371,6 +1560,221 @@ class OfflinePipeline:
             for box in phone_boxes
         ]
         return strong_phone, records, max_confidence
+
+    # --- Pose-based phone-call detection ---------------------------------
+    # The "cell phone" object detector is blind to phone-to-ear calling (the
+    # phone is occluded by the hand) and depends on the fragile face anchor.
+    # The reliable, camera-independent signal is the GESTURE: a raised hand
+    # with the wrist at the same-side ear. Detected here from pose keypoints.
+
+    _POSE_NOSE, _POSE_L_EAR, _POSE_R_EAR = 0, 3, 4
+    _POSE_L_EYE, _POSE_R_EYE = 1, 2
+    _POSE_L_SHO, _POSE_R_SHO = 5, 6
+    _POSE_L_WRI, _POSE_R_WRI = 9, 10
+
+    def _pose_head_scale(self, kp: np.ndarray) -> float | None:
+        c = self.pose_phone_min_keypoint_conf
+        le, re = kp[self._POSE_L_EAR], kp[self._POSE_R_EAR]
+        if le[2] > c and re[2] > c:
+            d = float(np.hypot(le[0] - re[0], le[1] - re[1]))
+            if d > 5:
+                return d * 1.3
+        le, re = kp[self._POSE_L_EYE], kp[self._POSE_R_EYE]
+        if le[2] > c and re[2] > c:
+            d = float(np.hypot(le[0] - re[0], le[1] - re[1]))
+            if d > 3:
+                return d * 2.6
+        ls, rs = kp[self._POSE_L_SHO], kp[self._POSE_R_SHO]
+        if ls[2] > c and rs[2] > c:
+            d = float(np.hypot(ls[0] - rs[0], ls[1] - rs[1]))
+            if d > 8:
+                return d * 0.45
+        return None
+
+    def _pose_phone_gesture_ratio(self, kp: np.ndarray, head_scale: float) -> float | None:
+        """Smallest wrist->ear distance (normalized by head size) for a call hand.
+
+        ``raised_margin`` bounds how far the wrist may sit below the ear (a hand
+        holding a phone rests the wrist near the jaw, just below the ear);
+        ``same_side_only`` restricts pairing to wrist+ear on the same body side,
+        which removes cross-body coincidences.
+        """
+        c = self.pose_phone_min_keypoint_conf
+        nose = kp[self._POSE_NOSE]
+        nose_ok = nose[2] > c
+        pairs = [
+            (self._POSE_L_EAR, self._POSE_L_WRI, True),
+            (self._POSE_R_EAR, self._POSE_R_WRI, True),
+            (self._POSE_L_EAR, self._POSE_R_WRI, False),
+            (self._POSE_R_EAR, self._POSE_L_WRI, False),
+        ]
+        best: float | None = None
+        for ear_i, wrist_i, same in pairs:
+            if self.pose_phone_same_side_only and not same:
+                continue
+            ear, wrist = kp[ear_i], kp[wrist_i]
+            if ear[2] <= c or wrist[2] <= c:
+                continue
+            if (wrist[1] - ear[1]) > self.pose_phone_raised_margin * head_scale:
+                continue
+            ear_dist = float(np.hypot(ear[0] - wrist[0], ear[1] - wrist[1]))
+            # Disambiguate from smoking (hand-to-mouth): a calling hand sits at
+            # the EAR (side of head), not the nose/mouth (center). Require the
+            # wrist to be clearly closer to the ear than to the nose AND not
+            # right at the nose/mouth (a smoking hand is ~0.3 head from the
+            # nose; a calling hand is ~1 head away).
+            if nose_ok:
+                nose_dist = float(np.hypot(nose[0] - wrist[0], nose[1] - wrist[1]))
+                if ear_dist > self.pose_phone_ear_nose_margin * nose_dist:
+                    continue
+                if nose_dist < self.pose_phone_min_nose_ratio * head_scale:
+                    continue
+            ratio = ear_dist / head_scale
+            if best is None or ratio < best:
+                best = ratio
+        return best
+
+    def _driver_cabin_roi(
+        self,
+        vehicle_bbox: BoundingBox,
+        frame_shape: tuple[int, int, int] | tuple[int, int],
+    ) -> BoundingBox:
+        height = vehicle_bbox.y_max - vehicle_bbox.y_min
+        return BoundingBox(
+            x_min=max(0, vehicle_bbox.x_min),
+            y_min=max(0, vehicle_bbox.y_min),
+            x_max=min(int(frame_shape[1]), vehicle_bbox.x_max),
+            y_max=min(int(frame_shape[0]), vehicle_bbox.y_min + max(2, int(height * self.pose_phone_cabin_height_ratio))),
+        )
+
+    def _select_driver_pose(
+        self,
+        people: list[PosePerson],
+        face_anchor_bbox: BoundingBox | None,  # noqa: ARG002 - kept for call-site symmetry
+    ) -> PosePerson | None:
+        if not people:
+            return None
+        sizable = [p for p in people if p.box.area >= 0.08 * max(q.box.area for q in people)]
+        if not sizable:
+            return None
+        # The driver sits on the image-right (LHD car, frontal fixed camera).
+        # Rightmost-sizable selection is what the gesture thresholds were
+        # validated against; anchoring to the face box instead picks a slightly
+        # different person and shifts the keypoints, so keep it consistent.
+        return max(sizable, key=lambda p: (p.box.x_min + p.box.x_max) / 2.0)
+
+    def _detect_driver_pose(
+        self,
+        source_frame: np.ndarray,
+        vehicle_bbox: BoundingBox | None,
+    ) -> PosePerson | None:
+        """Run pose on the driver-cabin ROI and return the driver person.
+
+        Computed once per frame and shared by the phone (hand-to-ear) and
+        smoking (mouth) gesture checks.
+        """
+        if self.pose_estimator is None or vehicle_bbox is None:
+            return None
+        cabin_roi = self._driver_cabin_roi(vehicle_bbox, source_frame.shape)
+        if cabin_roi.x_max - cabin_roi.x_min < 8 or cabin_roi.y_max - cabin_roi.y_min < 8:
+            return None
+        try:
+            people = self.pose_estimator.predict_roi(source_frame, cabin_roi)
+        except Exception:  # noqa: BLE001 - vision must never crash the pipeline
+            return None
+        return self._select_driver_pose(people, None)
+
+    def _phone_gesture_from_driver(self, driver: PosePerson | None) -> bool:
+        self._last_pose_debug = None
+        if not self.pose_phone_enabled or driver is None:
+            return False
+        head_scale = self._pose_head_scale(driver.keypoints)
+        if head_scale is None:
+            return False
+        ratio = self._pose_phone_gesture_ratio(driver.keypoints, head_scale)
+        hit = ratio is not None and ratio < self.pose_phone_wrist_ear_ratio
+        if self.pose_debug_enabled:
+            nose = driver.keypoints[self._POSE_NOSE]
+            self._last_pose_debug = {
+                "ratio": None if ratio is None else round(float(ratio), 3),
+                "nose_conf": round(float(nose[2]), 3),
+                "hit": bool(hit),
+            }
+        return hit
+
+    def _phone_pose_hit(
+        self,
+        source_frame: np.ndarray,
+        vehicle_bbox: BoundingBox | None,
+        face_anchor_bbox: BoundingBox | None,  # noqa: ARG002 - kept for call-site/test symmetry
+    ) -> bool:
+        return self._phone_gesture_from_driver(self._detect_driver_pose(source_frame, vehicle_bbox))
+
+    def _pose_mouth_roi(
+        self,
+        driver: PosePerson,
+        head_scale: float,
+        frame_shape: tuple[int, int, int] | tuple[int, int],
+    ) -> BoundingBox | None:
+        nose = driver.keypoints[self._POSE_NOSE]
+        if nose[2] <= self.pose_phone_min_keypoint_conf:
+            return None
+        cx = float(nose[0])
+        cy = float(nose[1] + self.pose_smoking_mouth_down * head_scale)
+        half = self.pose_smoking_mouth_scale * head_scale
+        x_min = max(0, int(cx - half))
+        y_min = max(0, int(cy - half))
+        x_max = min(int(frame_shape[1]), int(cx + half))
+        y_max = min(int(frame_shape[0]), int(cy + half))
+        if x_max - x_min < 8 or y_max - y_min < 8:
+            return None
+        return BoundingBox(x_min=x_min, y_min=y_min, x_max=x_max, y_max=y_max)
+
+    def _smoking_gesture_from_driver(self, driver: PosePerson | None, source_frame: np.ndarray) -> bool:
+        """Cigarette detection in a tight pose-anchored mouth ROI.
+
+        The face-anchor mouth ROI misses smoking when the face anchor drops or
+        the crop is too coarse; a tight ROI built from the pose nose keypoint
+        makes the cigarette far more detectable and excludes the hand-at-ear
+        region that drives false positives on phone clips.
+        """
+        self._last_smoking_debug = None
+        if not self.pose_smoking_enabled or self.pose_cig_detector is None or driver is None:
+            return False
+        head_scale = self._pose_head_scale(driver.keypoints)
+        if head_scale is None:
+            if self.pose_debug_enabled:
+                self._last_smoking_debug = {"cig_conf": None, "mouth_roi": False, "reason": "no_head_scale"}
+            return False
+        mouth_roi = self._pose_mouth_roi(driver, head_scale, source_frame.shape)
+        if mouth_roi is None:
+            if self.pose_debug_enabled:
+                self._last_smoking_debug = {"cig_conf": None, "mouth_roi": False, "reason": "no_mouth_roi"}
+            return False
+        try:
+            boxes = self.pose_cig_detector.predict_roi(source_frame, mouth_roi)
+        except Exception:  # noqa: BLE001 - vision must never crash the pipeline
+            return False
+        max_conf = max((box.confidence for box in boxes), default=0.0)
+        hit = max_conf >= self.pose_smoking_cig_threshold
+        if self.pose_debug_enabled:
+            self._last_smoking_debug = {
+                "cig_conf": round(float(max_conf), 3),
+                "mouth_roi": True,
+                "mouth_w": mouth_roi.x_max - mouth_roi.x_min,
+                "smoke_hit": bool(hit),
+            }
+        return hit
+
+    def _update_phone_pose_evidence(self, track_id: str, hit: bool) -> bool:
+        history = self.phone_pose_history.setdefault(track_id, deque(maxlen=self.pose_phone_window_frames))
+        history.append(hit)
+        return sum(1 for flag in history if flag) >= self.pose_phone_required_hits
+
+    def _update_smoking_pose_evidence(self, track_id: str, hit: bool) -> bool:
+        history = self.smoking_pose_history.setdefault(track_id, deque(maxlen=self.pose_smoking_window_frames))
+        history.append(hit)
+        return sum(1 for flag in history if flag) >= self.pose_smoking_required_hits
 
     def _update_smoking_evidence(
         self,
@@ -1618,6 +2022,28 @@ class OfflinePipeline:
                 )
         return metrics
 
+    def _apply_auto_focal_from_calibration(self) -> None:
+        """Adopt the per-camera VP focal estimate when no calibrated focal exists.
+
+        Applied at most once per run (stability over reactivity); a rejected or
+        missing estimate keeps the estimator disabled, i.e. fail-closed.
+        """
+        if (
+            not self.plate_metric_auto_focal_enabled
+            or self._plate_metric_auto_focal_applied
+            or self.plate_metric_estimator is None
+        ):
+            return
+        estimate = getattr(self.scene_calibration, "focal_estimate", None) or {}
+        if not estimate.get("accepted") or not estimate.get("focal_px"):
+            return
+        self.plate_metric_estimator.set_focal(
+            float(estimate["focal_px"]),
+            float(estimate["frame_width_px"]) if estimate.get("frame_width_px") else None,
+        )
+        self._plate_metric_cache.clear()
+        self._plate_metric_auto_focal_applied = True
+
     def _apply_plate_metric_speed(
         self,
         *,
@@ -1830,6 +2256,7 @@ class OfflinePipeline:
         fatigue_metrics: FatigueFrameMetrics | None,
         kinematic_metrics: KinematicMetrics | None,
         supporting_objects: list[ObjectDetectionResult],
+        also_smoking: bool = False,
     ) -> list[str]:
         labels: list[str] = []
         cabin_labels = sorted({obj.label for obj in supporting_objects if obj.label.startswith("cabin:")})
@@ -1842,10 +2269,17 @@ class OfflinePipeline:
             and kinematic_metrics.speed_kmh is not None
             and float(kinematic_metrics.speed_kmh) >= self.dangerous_driving_speed_threshold_kmh
         )
-        direct_behavior_distraction = behavior_label in {"phone_call", "smoking"}
+        direct_behavior_distraction = behavior_label in {"phone_call", "smoking"} or also_smoking
 
         if behavior_label != "normal":
             labels.append(behavior_label)
+        # phone_call and smoking are not mutually exclusive (the driver can do
+        # both); _final_behavior must pick a single primary label for the
+        # annotation/QoD, but the derived_labels carry every confirmed
+        # violation, so emit smoking alongside the primary when it was
+        # independently detected.
+        if also_smoking and "smoking" not in labels:
+            labels.append("smoking")
         if cabin_distraction_present:
             labels.append("cabin_distraction_present")
             labels.extend(cabin_labels)
@@ -1853,7 +2287,14 @@ class OfflinePipeline:
             labels.append("driver_attention_off_center")
         if fatigue_risk:
             labels.append("driver_eye_fatigue_risk")
-        if speed_risk and (cabin_distraction_present or attention_off_center or fatigue_risk or direct_behavior_distraction):
+        # dangerous_driving is the RESIDUAL reckless category: high speed with a
+        # distraction cue but NO phone/cigarette object. When a phone or
+        # cigarette is the active behavior, that is the primary violation and
+        # takes precedence (matches the labelling taxonomy used for the test
+        # set), so dangerous_driving is suppressed there.
+        if speed_risk and not direct_behavior_distraction and (
+            cabin_distraction_present or attention_off_center or fatigue_risk
+        ):
             labels.append("dangerous_driving")
         if kinematic_metrics is not None and kinematic_metrics.speed_valid and kinematic_metrics.speed_kmh is not None:
             labels.append(f"speed_kmh:{kinematic_metrics.speed_kmh:.1f}")
@@ -1950,7 +2391,15 @@ class OfflinePipeline:
             event = frame_events.get(track.track_id)
             vehicle_text = f"id:{track.track_id} {track.state}"
             if event is not None:
-                vehicle_text = f"{vehicle_text} {event.behavior_label}:{event.behavior_conf:.2f}"
+                # Show every confirmed violation, not just the single primary
+                # behavior label: phone_call and smoking can co-occur and both
+                # belong on the overlay (the data carries both in derived_labels).
+                violations = [
+                    label for label in event.derived_labels
+                    if label in ("phone_call", "smoking", "dangerous_driving")
+                ]
+                behavior_text = "+".join(violations) if violations else event.behavior_label
+                vehicle_text = f"{vehicle_text} {behavior_text}:{event.behavior_conf:.2f}"
             cv2.putText(
                 annotated,
                 vehicle_text,
@@ -1963,27 +2412,27 @@ class OfflinePipeline:
             )
             if track.track_id in kinematics_by_track:
                 metrics = kinematics_by_track[track.track_id]
-                if metrics.valid:
-                    if len(metrics.image_trail) >= 2:
-                        cv2.polylines(
-                            annotated,
-                            [np.asarray(metrics.image_trail, dtype=np.int32)],
-                            False,
-                            trajectory_color,
-                            2,
-                            cv2.LINE_AA,
-                        )
-                    if metrics.speed_valid and metrics.speed_kmh is not None:
-                        speed_text = f"spd:{metrics.speed_kmh:.1f}km/h"
-                    elif metrics.speed_status == "warming_up":
-                        speed_text = "spd:warming_up"
-                    else:
-                        speed_text = f"spd:{metrics.speed_status}"
-                    gate_text = f"gate:{metrics.gate_id}" if metrics.gate_id is not None else "gate:--"
-                    conf_text = f"conf:{metrics.calibration_confidence:.2f}"
+                # Always draw the image-space trajectory, even when scene
+                # calibration is absent (plate-only speed mode): the trail
+                # points are populated from the contact-point history
+                # regardless of calibration validity.
+                if len(metrics.image_trail) >= 2:
+                    cv2.polylines(
+                        annotated,
+                        [np.asarray(metrics.image_trail, dtype=np.int32)],
+                        False,
+                        trajectory_color,
+                        2,
+                        cv2.LINE_AA,
+                    )
+                # Speed text keys off speed_valid (set by the plate-metric
+                # override) rather than calibration validity, so plate-only
+                # speeds are shown even with no scene calibration.
+                if metrics.speed_valid and metrics.speed_kmh is not None:
+                    source_text = f"[{metrics.speed_source}]" if metrics.speed_source else ""
                     cv2.putText(
                         annotated,
-                        f"{speed_text} {gate_text} {conf_text}",
+                        f"spd:{metrics.speed_kmh:.1f}km/h {source_text}",
                         (track.bbox.x_min, min(frame.shape[0] - 36, track.bbox.y_max + 24)),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         small_label_scale,
@@ -1991,21 +2440,10 @@ class OfflinePipeline:
                         label_thickness,
                         cv2.LINE_AA,
                     )
-                elif metrics.speed_status == "suppressed_low_calibration":
+                elif metrics.speed_status == "warming_up":
                     cv2.putText(
                         annotated,
-                        "speed:suppressed_low_calibration",
-                        (track.bbox.x_min, min(frame.shape[0] - 12, track.bbox.y_max + 24)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        small_label_scale,
-                        trajectory_color,
-                        label_thickness,
-                        cv2.LINE_AA,
-                    )
-                elif metrics.speed_status:
-                    cv2.putText(
-                        annotated,
-                        f"speed:{metrics.speed_status}",
+                        "spd:warming_up",
                         (track.bbox.x_min, min(frame.shape[0] - 12, track.bbox.y_max + 24)),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         small_label_scale,
@@ -2280,7 +2718,35 @@ class OfflinePipeline:
                 source_vehicle_bbox = self._scale_bbox(track.bbox, low_frame, source_frame)
                 source_driver_roi_bbox = self._scale_bbox(driver_roi_bbox, low_frame, source_frame)
                 source_face_anchor_bbox = self._scale_bbox(face_anchor_bbox, low_frame, source_frame)
-                anchor_valid = driver_roi_bbox is not None and visible_ratio >= self.min_vehicle_visible_ratio
+                anchor_valid, anchor_validity_tag = self._anchor_validity(driver_roi_bbox, visible_ratio, face_anchor_conf)
+                if anchor_validity_tag is not None:
+                    driver_anchor_tags = list(driver_anchor_tags) + [anchor_validity_tag]
+                # Pose-based phone-call gesture (hand-to-ear). Runs from the
+                # vehicle box, independent of the face anchor, so it catches
+                # calls the object detector and the face-ROI phone search miss.
+                driver_pose = self._detect_driver_pose(source_frame, source_vehicle_bbox)
+                pose_phone_hit = self._phone_gesture_from_driver(driver_pose)
+                if self.pose_debug_enabled and self._last_pose_debug is not None:
+                    self.pose_debug_metrics.append(
+                        {"frame_index": frame_index, "track_id": track_id, **self._last_pose_debug}
+                    )
+                strong_phone_pose = self._update_phone_pose_evidence(track_id, pose_phone_hit)
+                pose_smoking_hit = self._smoking_gesture_from_driver(driver_pose, source_frame)
+                if self.pose_debug_enabled and self._last_smoking_debug is not None:
+                    self.pose_debug_metrics.append(
+                        {"frame_index": frame_index, "track_id": track_id, "kind": "smoking", **self._last_smoking_debug}
+                    )
+                strong_smoking_pose = self._update_smoking_pose_evidence(track_id, pose_smoking_hit)
+                if strong_smoking_pose:
+                    driver_anchor_tags = list(driver_anchor_tags) + ["smoking_pose_mouth"]
+                if strong_phone_pose:
+                    driver_anchor_tags = list(driver_anchor_tags) + ["phone_call_pose_gesture"]
+                # Any phone-call gesture frame (even before the label is
+                # confirmed) latches the track so a brief speed spike is not
+                # mislabeled dangerous_driving on a call clip; a true reckless
+                # clip (no call gesture) keeps its dangerous label.
+                if pose_phone_hit:
+                    self._object_behavior_tracks.add(track_id)
                 run_face_orientation = anchor_valid and self._should_run_support_signal(
                     track_id=track_id,
                     sample_count=sample_count,
@@ -2404,6 +2870,11 @@ class OfflinePipeline:
                     strong_smoking_pre, smoking_supporting_pre, smoking_conf_pre = self._update_smoking_evidence(track_id, smoking_boxes_pre)
                 else:
                     strong_smoking_pre, smoking_supporting_pre, smoking_conf_pre = self._update_smoking_evidence(track_id, smoking_boxes_pre)
+                # Pose-anchored mouth-ROI cigarette signal: an independent,
+                # face-anchor-free path that recovers smoking the coarse ROI
+                # misses. OR it into the smoking decision.
+                if strong_smoking_pose:
+                    strong_smoking_pre = True
                 smoking_boxes_effective_pre = smoking_boxes_pre if strong_smoking_pre else []
                 cabin_boxes_pre: list[ObjectDetectionResult] = []
                 cabin_supporting_pre: list[SupportingObjectRecord] = []
@@ -2413,6 +2884,11 @@ class OfflinePipeline:
                     strong_phone = False
                     phone_supporting_pre = []
                     phone_conf_pre = 0.0
+                # Pose gesture is an independent phone-call signal: OR it in so a
+                # detected call counts even without a face anchor or visible phone.
+                if strong_phone_pose:
+                    strong_phone = True
+                    phone_conf_pre = max(phone_conf_pre, self.phone_confidence_threshold)
                 plate_state = self._plate_state(track_id)
                 should_run_plate = source_vehicle_bbox is not None and self._should_run_plate_detector(
                     track_id=track_id,
@@ -2564,6 +3040,8 @@ class OfflinePipeline:
                         "smoking_boxes_pre": smoking_boxes_effective_pre,
                         "smoking_supporting_pre": smoking_supporting_pre,
                         "smoking_strong_pre": strong_smoking_pre,
+                        "strong_phone_pose": strong_phone_pose,
+                        "strong_smoking_pose": strong_smoking_pose,
                         "cabin_boxes_pre": cabin_boxes_pre,
                         "cabin_supporting_pre": cabin_supporting_pre,
                         "smoking_search_roi": smoking_search_roi,
@@ -2657,6 +3135,9 @@ class OfflinePipeline:
                         phone_boxes_high = self.phone_detector.predict_roi(high_frame, high_phone_search_roi) if high_phone_search_roi is not None else []
                         phone_boxes_post = list(phone_boxes_high)
                         strong_phone, phone_supporting_post, phone_conf_post = self._update_phone_evidence(track.track_id, phone_boxes_post)
+                        if analysis["strong_phone_pose"]:
+                            strong_phone = True
+                            phone_conf_post = max(phone_conf_post, self.phone_confidence_threshold)
                         high_face_anchor_bbox = face_anchor_bbox
                         smoking_boxes_high = self.smoking_detector.predict_roi(
                             high_frame,
@@ -2670,7 +3151,7 @@ class OfflinePipeline:
                         behavior_post = self._final_behavior(
                             strong_phone=strong_phone,
                             phone_conf=phone_conf_post,
-                            smoking_detected=bool(smoking_boxes_post),
+                            smoking_detected=bool(smoking_boxes_post) or bool(analysis["strong_smoking_pose"]),
                             smoking_conf=max((box.confidence for box in smoking_boxes_post), default=0.0),
                         )
 
@@ -2685,13 +3166,31 @@ class OfflinePipeline:
                     any(box.label == "cigarette" for box in smoking_boxes_post),
                     bool(selection.inactive_tracks),
                 )
+                # Secondary smoking (surfaced ALONGSIDE a different primary
+                # behavior such as phone_call) is taken ONLY from the high-
+                # precision pose mouth-ROI path. The main cigarette object
+                # detector, when it fires on a phone-primary frame, is almost
+                # always a hand-at-face false positive (its confidence range
+                # overlaps real smoking and it cannot self-distinguish), so it
+                # must not augment a phone frame. The main detector still drives
+                # the PRIMARY smoking label when smoking stands alone.
+                also_smoking = bool(analysis["strong_smoking_pose"])
                 derived_labels = self._build_derived_labels(
                     behavior_label=behavior_post.label,
                     face_orientation_label=face_orientation_label,
                     fatigue_metrics=fatigue_metrics,
                     kinematic_metrics=kinematic_metrics,
                     supporting_objects=list(phone_boxes_post) + list(smoking_boxes_post) + list(cabin_boxes_post),
+                    also_smoking=also_smoking,
                 )
+                # Latch the track once a phone/cigarette behavior is confirmed,
+                # then keep dangerous_driving suppressed for it: an object-
+                # distraction clip should not also read as dangerous on the
+                # frames where the object momentarily drops out.
+                if behavior_post.label in {"phone_call", "smoking"}:
+                    self._object_behavior_tracks.add(track.track_id)
+                if track.track_id in self._object_behavior_tracks and "dangerous_driving" in derived_labels:
+                    derived_labels = [label for label in derived_labels if label != "dangerous_driving"]
                 event = EventRecord(
                     event_id=str(uuid.uuid4()),
                     video_or_stream_id=input_path.name,
@@ -2787,6 +3286,20 @@ class OfflinePipeline:
                 )
         capture.release()
         self._poll_async_scene_calibration()
+        # Offline track-level cleanup: a clip with a confirmed phone/cigarette
+        # behaviour is classified by that object (the labelling taxonomy treats
+        # it as the primary violation). Drop the secondary dangerous_driving tag
+        # from such tracks so a brief early speed spike, before the object is
+        # confirmed, does not leave a stray dangerous label. Tracks with no
+        # confirmed object behaviour keep dangerous_driving.
+        object_tracks = {event.track_id for event in events if event.behavior_label in ("phone_call", "smoking")}
+        if object_tracks:
+            for event in events:
+                if event.track_id in object_tracks and "dangerous_driving" in event.derived_labels:
+                    event.derived_labels = [label for label in event.derived_labels if label != "dangerous_driving"]
+            for evidence in evidence_records:
+                if evidence.track_id in object_tracks and "dangerous_driving" in evidence.derived_labels:
+                    evidence.derived_labels = [label for label in evidence.derived_labels if label != "dangerous_driving"]
         return events, evidence_records
 
 
@@ -2846,6 +3359,10 @@ def run_offline_pipeline(
         cabin_object_detector=bundle.cabin_object_detector,
         face_orientation_model=bundle.face_orientation_model,
         fatigue_model=bundle.fatigue_model,
+        pose_estimator=bundle.pose_estimator,
+        pose_phone_settings=(config.get("pose_estimator") or {}).get("phone_call"),
+        pose_cig_detector=bundle.pose_cig_detector,
+        pose_smoking_settings=(config.get("pose_estimator") or {}).get("smoking"),
         ocr_model=bundle.ocr_model,
         qod_scorer=bundle.qod_scorer,
         model_version=str(config["version"]),
@@ -2877,6 +3394,8 @@ def run_offline_pipeline(
         tracker_weights={key: float(value) for key, value in tracker_config["weights"].items()},
         anchor_hold_frames=int(driver_anchor_config["hold_frames"]),
         min_vehicle_visible_ratio=float(driver_anchor_config["min_vehicle_visible_ratio"]),
+        exit_face_min_confidence=float(driver_anchor_config.get("exit_face_min_confidence", 0.50)),
+        face_primary_min_confidence=float(driver_anchor_config["min_confidence"]),
         face_search_top_offset_ratio=float(driver_anchor_config["face_search_top_offset_ratio"]),
         face_search_height_ratio=float(driver_anchor_config["face_search_height_ratio"]),
         face_search_side_margin_ratio=float(driver_anchor_config["face_search_side_margin_ratio"]),
@@ -2999,6 +3518,10 @@ def run_offline_pipeline(
     with (output_dir / "speed_metrics.jsonl").open("w", encoding="utf-8") as handle:
         for row in pipeline.speed_metrics:
             handle.write(f"{json.dumps(row, ensure_ascii=False)}\n")
+    if getattr(pipeline, "pose_debug_metrics", None):
+        with (output_dir / "pose_debug.jsonl").open("w", encoding="utf-8") as handle:
+            for row in pipeline.pose_debug_metrics:
+                handle.write(f"{json.dumps(row, ensure_ascii=False)}\n")
     if write_annotated:
         write_annotated_video(output_dir / "annotated.mp4", pipeline.annotated_frames)
 

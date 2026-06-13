@@ -48,6 +48,7 @@ class SceneCalibrationV2:
     stripe_fit_residual_px: float | None = None
     vp_line_distance_px: float | None = None
     frame_shape: tuple[int, int] | None = None
+    focal_estimate: dict[str, object] | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -56,6 +57,7 @@ class SceneCalibrationV2:
             "reason": self.reason,
             "sampled_frames": int(self.sampled_frames),
             "track_point_count": int(self.track_point_count),
+            "focal_estimate": self.focal_estimate,
             "stripe_count": int(self.stripe_count),
             "selected_vp": (
                 None
@@ -185,6 +187,15 @@ def _estimate_vanishing_points(gray_image: np.ndarray) -> tuple[bool, list[tuple
         return False, [], str(exc)
     if lines_2d.shape[1] < 6:
         return False, [], "not_enough_lines_for_globustvp"
+    # Cluttered backgrounds can yield thousands of lines and the SDP solve time
+    # explodes with line count (observed: hours on a 4K street composite, while
+    # the sample parking-lot scenes stay far below this cap). Keep the longest
+    # lines: caps the problem size without affecting simple scenes.
+    # Layout is homogeneous (6, N): rows (x1, y1, 1, x2, y2, 1).
+    if lines_2d.shape[1] > 250:
+        lengths = np.hypot(lines_2d[3] - lines_2d[0], lines_2d[4] - lines_2d[1])
+        keep = np.argsort(-lengths)[:250]
+        lines_2d = lines_2d[:, keep]
     intrinsics = _build_intrinsics(gray_image.shape[:2])
     normalized_lines = normalize_lines(intrinsics, lines_2d).T
     para_lines = compute_backprojection_normals(normalized_lines)
@@ -197,8 +208,20 @@ def _estimate_vanishing_points(gray_image: np.ndarray) -> tuple[bool, list[tuple
         "is_fast_solver": True,
         "eigen_threshold": 1,
         "solver": "SCS",
+        # Backstop: never let one SDP run unbounded. Converged solutions are
+        # unaffected; non-converged ones surface as a failed (fail-closed)
+        # calibration instead of a hung pipeline.
+        "solver_opts": {"max_iters": 20000, "time_limit_secs": 20.0},
+        # Bound the solver's outer retry loop too (patched into our vendored
+        # GlobustVP): scenes without a clean orthogonal VP triplet otherwise
+        # reset and retry forever, one SDP solve per retry.
+        "max_attempts": 120,
+        "time_budget_secs": 45.0,
     }
-    status, estimated_vps, _estimated_corrs = globustvp(normalized_lines, para_lines, uncertainty, params)
+    try:
+        status, estimated_vps, _estimated_corrs = globustvp(normalized_lines, para_lines, uncertainty, params)
+    except Exception as exc:  # noqa: BLE001 - solver failures must fail closed, not crash the run
+        return False, [], f"globustvp_error:{type(exc).__name__}"
     if not status or estimated_vps.size == 0:
         return False, [], "globustvp_solver_failed"
     candidates: list[tuple[float, float]] = []
@@ -405,6 +428,11 @@ class SceneGeometryBootstrapV2:
         self.track_points: list[tuple[float, float]] = []
         self.background_gray: np.ndarray | None = None
         self.frame_shape: tuple[int, int] | None = None
+        # Separate small median stack for focal estimation: the max-composite
+        # used for zebra detection is full of ghost edges that poison line
+        # families, a median background suppresses moving objects cleanly.
+        self._focal_frames: list[np.ndarray] = []
+        self._focal_frame_limit = 25
 
     def add_sample(self, frame: np.ndarray, visible_tracks: list[Track]) -> None:
         if self.sampled_frames >= self.calibration_bootstrap_frames:
@@ -425,9 +453,49 @@ class SceneGeometryBootstrapV2:
             self.background_gray = candidate
         else:
             self.background_gray = np.maximum(self.background_gray, candidate)
+        if len(self._focal_frames) < self._focal_frame_limit:
+            if width > 1280:
+                scale = 1280.0 / width
+                small = cv2.resize(gray, (1280, int(round(height * scale))), interpolation=cv2.INTER_AREA)
+            else:
+                small = gray
+            self._focal_frames.append(small)
         self.sampled_frames += 1
 
     def finalize(self, *, min_calibration_confidence: float, use_globustvp: bool = True) -> SceneCalibrationV2:
+        calibration = self._finalize_geometry(
+            min_calibration_confidence=min_calibration_confidence,
+            use_globustvp=use_globustvp,
+        )
+        # Per-camera focal diagnostic from orthogonal vanishing points; attached
+        # regardless of whether the ground-plane calibration succeeded, because
+        # the plate-metric speed branch can use it even without zebra scale.
+        # The median stack suppresses moving vehicles; estimates are rescaled
+        # back to the original frame width.
+        if self._focal_frames or self.background_gray is not None:
+            try:
+                from pipeline.runtime.focal_estimation import estimate_focal_from_gray
+
+                if self._focal_frames:
+                    median_bg = np.median(
+                        np.stack(self._focal_frames).astype(np.float32), axis=0
+                    ).astype(np.uint8)
+                    estimate = estimate_focal_from_gray(median_bg)
+                    if self.frame_shape is not None and estimate.focal_px is not None:
+                        full_width = self.frame_shape[1]
+                        ratio = full_width / float(estimate.frame_width_px)
+                        estimate.focal_px = estimate.focal_px * ratio
+                        estimate.frame_width_px = full_width
+                    elif self.frame_shape is not None:
+                        estimate.frame_width_px = self.frame_shape[1]
+                else:
+                    estimate = estimate_focal_from_gray(self.background_gray)
+                calibration.focal_estimate = estimate.to_dict()
+            except Exception:  # noqa: BLE001 - diagnostics must never break calibration
+                calibration.focal_estimate = None
+        return calibration
+
+    def _finalize_geometry(self, *, min_calibration_confidence: float, use_globustvp: bool = True) -> SceneCalibrationV2:
         if self.frame_shape is None or self.background_gray is None:
             return SceneCalibrationV2(
                 ready=False,

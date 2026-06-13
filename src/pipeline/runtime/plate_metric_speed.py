@@ -515,6 +515,21 @@ class PlateMetricSpeedEstimator:
     def reset_track(self, track_id: str) -> None:
         self._tracks.pop(str(track_id), None)
 
+    def reset_all_tracks(self) -> None:
+        self._tracks.clear()
+
+    def set_focal(self, focal_px: float, calibration_frame_width_px: float | None) -> None:
+        """Install a focal (e.g. auto-estimated per camera) and restart history.
+
+        Existing per-track trajectories were built with the old focal and would
+        mix scales, so they are discarded.
+        """
+        self.focal_px = float(focal_px)
+        self.focal_calibration_frame_width_px = (
+            None if not calibration_frame_width_px else float(calibration_frame_width_px)
+        )
+        self.reset_all_tracks()
+
     def _effective_focal(self, frame_width_px: int) -> float:
         assert self.focal_px is not None
         if self.focal_calibration_frame_width_px is None:
