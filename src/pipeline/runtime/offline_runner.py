@@ -2350,9 +2350,10 @@ class OfflinePipeline:
             "cigarette": (0, 0, 255),
         }
         text_color = (255, 255, 255)
-        label_font_scale = 0.72
-        label_thickness = 2
-        small_label_scale = 0.66
+        label_font_scale = 0.55
+        label_thickness = 1
+        small_label_scale = 0.48
+        box_thickness = 1
         state_colors = {
             "active_moving": (0, 255, 0),
             "inactive_stationary": (128, 128, 128),
@@ -2388,7 +2389,7 @@ class OfflinePipeline:
                 (track.bbox.x_min, track.bbox.y_min),
                 (track.bbox.x_max, track.bbox.y_max),
                 color,
-                2,
+                box_thickness,
             )
             event = frame_events.get(track.track_id)
             vehicle_text = f"id:{track.track_id} {track.state}"
@@ -2424,7 +2425,7 @@ class OfflinePipeline:
                         [np.asarray(metrics.image_trail, dtype=np.int32)],
                         False,
                         trajectory_color,
-                        2,
+                        box_thickness,
                         cv2.LINE_AA,
                     )
                 # Speed text keys off speed_valid (set by the plate-metric
@@ -2459,7 +2460,7 @@ class OfflinePipeline:
                     (event.plate_bbox.x_min, event.plate_bbox.y_min),
                     (event.plate_bbox.x_max, event.plate_bbox.y_max),
                     plate_color,
-                    2,
+                    box_thickness,
                 )
                 if event.plate_text:
                     cv2.putText(
@@ -2491,7 +2492,7 @@ class OfflinePipeline:
                 (driver_roi_bbox.x_min, driver_roi_bbox.y_min),
                 (driver_roi_bbox.x_max, driver_roi_bbox.y_max),
                 driver_roi_color,
-                2,
+                box_thickness,
             )
             cv2.putText(
                 annotated,
@@ -2515,7 +2516,7 @@ class OfflinePipeline:
                 (face_anchor_bbox.x_min, face_anchor_bbox.y_min),
                 (face_anchor_bbox.x_max, face_anchor_bbox.y_max),
                 face_color,
-                2,
+                box_thickness,
             )
             cv2.putText(
                 annotated,
@@ -2557,7 +2558,7 @@ class OfflinePipeline:
                     (obj.bbox.x_min, obj.bbox.y_min),
                     (obj.bbox.x_max, obj.bbox.y_max),
                     object_color,
-                    2,
+                    box_thickness,
                 )
                 cv2.putText(
                     annotated,
@@ -2588,21 +2589,21 @@ class OfflinePipeline:
             for a, b in ((9, 7), (7, 5), (10, 8), (8, 6), (5, 6), (3, 0), (4, 0)):
                 pa, pb = _kp(a), _kp(b)
                 if pa and pb:
-                    cv2.line(annotated, pa, pb, pose_color, 2, cv2.LINE_AA)
+                    cv2.line(annotated, pa, pb, pose_color, box_thickness, cv2.LINE_AA)
             for idx in (0, 3, 4, 5, 6, 7, 8, 9, 10):
                 p = _kp(idx)
                 if p:
-                    cv2.circle(annotated, p, 5, pose_color, -1)
+                    cv2.circle(annotated, p, 3, pose_color, -1)
             if ov.get("phone"):
                 pose_phone_active = True
                 for wri, ear in ((9, 3), (10, 4)):
                     pw, pe = _kp(wri), _kp(ear)
                     if pw and pe:
-                        cv2.line(annotated, pw, pe, phone_gesture_color, 4, cv2.LINE_AA)
+                        cv2.line(annotated, pw, pe, phone_gesture_color, 2, cv2.LINE_AA)
             if ov.get("smoking") and ov.get("mouth_roi") is not None:
                 pose_smoking_active = True
                 mr = ov["mouth_roi"]
-                cv2.rectangle(annotated, (mr.x_min, mr.y_min), (mr.x_max, mr.y_max), smoke_box_color, 3)
+                cv2.rectangle(annotated, (mr.x_min, mr.y_min), (mr.x_max, mr.y_max), smoke_box_color, box_thickness)
         # Pose-gesture legend as a top-left HUD, color-matched to the on-driver
         # geometry (magenta hand->ear line = phone, red box = cigarette ROI).
         # Kept clear of the face/fatigue labels that cluster around the head.
@@ -2663,7 +2664,7 @@ class OfflinePipeline:
                     (inset_x, inset_y),
                     (inset_x + inset_width, inset_y + inset_height),
                     driver_roi_color,
-                    2,
+                    box_thickness,
                 )
                 cv2.putText(
                     annotated,
