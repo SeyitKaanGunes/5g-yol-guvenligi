@@ -137,7 +137,14 @@
     }
   },
   "derived_label_rules": {
-    "dangerous_driving_speed_threshold_kmh": 12.0
+    "dangerous_driving_speed_threshold_kmh": 12.0,
+    "weaving": {
+      "enabled": true,
+      "min_reversals": 3,
+      "amplitude_car_widths": 0.6,
+      "smooth_window": 7,
+      "_note": "Pervasiz/savrukluk: arac hizi tehlikeli esigi (>=12 km/h) asarken yanal konum (bbox merkezi / bbox genisligi = arac-genisligi birimi) surekli yon degistirirse (>=min_reversals belirgin salinim, her biri >amplitude_car_widths) dangerous_driving tetiklenir. Hiz-kapisi dusuk-hiz park manevrasini eler (zigzag ama yavas => sayilmaz). Kafa-donuk ile OR'lanir."
+    }
   },
   "phone_detector": {
     "model_path": "artifacts/models/phone_detector/ultralytics/yolo26m.pt",

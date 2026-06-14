@@ -495,6 +495,7 @@ class OfflinePipeline:
         max_gate_dt_s: float = 5.0,
         max_valid_speed_kmh: float | None = None,
         dangerous_driving_speed_threshold_kmh: float = 12.0,
+        weaving_config: dict[str, Any] | None = None,
         plate_metric_config: dict[str, Any] | None = None,
         enable_async_scene_calibration: bool = False,
         async_scene_calibration_bootstrap_frames: int = 12,
@@ -643,6 +644,17 @@ class OfflinePipeline:
         self.max_gate_dt_s = float(max_gate_dt_s)
         self.max_valid_speed_kmh = None if max_valid_speed_kmh is None else float(max_valid_speed_kmh)
         self.dangerous_driving_speed_threshold_kmh = float(dangerous_driving_speed_threshold_kmh)
+        # Reckless WEAVING: at dangerous speed (>= threshold above), a vehicle whose
+        # lateral position (bbox-center / bbox-width = car-width units, so it is
+        # perspective-invariant) keeps reversing direction with large amplitude is
+        # swerving. The speed gate excludes low-speed parking zig-zag. Per-track
+        # lateral history of car-width-normalized centers accumulates over the clip.
+        weaving_settings = dict(weaving_config or {})
+        self.weaving_enabled = bool(weaving_settings.get("enabled", True))
+        self.weaving_min_reversals = max(1, int(weaving_settings.get("min_reversals", 3)))
+        self.weaving_amplitude_car_widths = float(weaving_settings.get("amplitude_car_widths", 0.6))
+        self.weaving_smooth_window = max(3, int(weaving_settings.get("smooth_window", 7)))
+        self._weaving_history: dict[str, deque[float]] = {}
         # Plate-metric speed: physically-grounded speed from the known plate width
         # (Z = f*W/w_px), independent of the zebra/gate ground-plane calibration.
         # When it yields a confident estimate it is preferred over the gate speed;
@@ -1313,6 +1325,7 @@ class OfflinePipeline:
         if phone_pose_history is not None:
             phone_pose_history.clear()
         self._object_behavior_tracks.discard(track_id)
+        self._weaving_history.pop(track_id, None)
         smoking_history = self.smoking_history.get(track_id)
         if smoking_history is not None:
             smoking_history.clear()
@@ -2248,6 +2261,43 @@ class OfflinePipeline:
                 deduped.append(tag)
         return deduped
 
+    def _update_weaving(self, track_id: str, vehicle_bbox: BoundingBox | None) -> bool:
+        """Track lateral weaving and report whether the swerve threshold is met.
+
+        Lateral position is the bbox center normalized by bbox width (car-width
+        units), so the metric is invariant to how near/far the vehicle is. The
+        normalized history accumulates per track; a confirmed reversal is a
+        smoothed lateral direction change whose swing exceeds the amplitude gate.
+        Returns True once at least `weaving_min_reversals` such swings exist.
+        """
+        if not self.weaving_enabled or vehicle_bbox is None:
+            return False
+        width = max(1.0, float(vehicle_bbox.x_max - vehicle_bbox.x_min))
+        center_x = (vehicle_bbox.x_min + vehicle_bbox.x_max) / 2.0
+        history = self._weaving_history.setdefault(track_id, deque(maxlen=256))
+        history.append(center_x / width)
+        if len(history) < self.weaving_smooth_window:
+            return False
+        return self._weaving_reversals(list(history)) >= self.weaving_min_reversals
+
+    def _weaving_reversals(self, lateral: list[float]) -> int:
+        series = np.asarray(lateral, dtype=float)
+        window = self.weaving_smooth_window
+        if len(series) >= window:
+            series = np.convolve(series, np.ones(window) / window, mode="same")
+        reversals = 0
+        last_extremum = float(series[0])
+        direction = 0
+        for index in range(1, len(series)):
+            delta = series[index] - series[index - 1]
+            new_direction = 1 if delta > 0 else (-1 if delta < 0 else direction)
+            if new_direction != 0 and new_direction != direction:
+                if abs(series[index - 1] - last_extremum) > self.weaving_amplitude_car_widths:
+                    reversals += 1
+                    last_extremum = float(series[index - 1])
+                direction = new_direction
+        return reversals
+
     def _build_derived_labels(
         self,
         *,
@@ -2257,6 +2307,7 @@ class OfflinePipeline:
         kinematic_metrics: KinematicMetrics | None,
         supporting_objects: list[ObjectDetectionResult],
         also_smoking: bool = False,
+        weaving: bool = False,
     ) -> list[str]:
         labels: list[str] = []
         cabin_labels = sorted({obj.label for obj in supporting_objects if obj.label.startswith("cabin:")})
@@ -2292,8 +2343,11 @@ class OfflinePipeline:
         # cigarette is the active behavior, that is the primary violation and
         # takes precedence (matches the labelling taxonomy used for the test
         # set), so dangerous_driving is suppressed there.
+        # dangerous_driving fires at speed when there is a recklessness cue:
+        # lateral weaving (swerving), a cabin distraction, head turned away, or
+        # fatigue. Weaving is the primary reckless-maneuver signal here.
         if speed_risk and not direct_behavior_distraction and (
-            cabin_distraction_present or attention_off_center or fatigue_risk
+            weaving or cabin_distraction_present or attention_off_center or fatigue_risk
         ):
             labels.append("dangerous_driving")
         if kinematic_metrics is not None and kinematic_metrics.speed_valid and kinematic_metrics.speed_kmh is not None:
@@ -2350,10 +2404,16 @@ class OfflinePipeline:
             "cigarette": (0, 0, 255),
         }
         text_color = (255, 255, 255)
-        label_font_scale = 0.55
-        label_thickness = 1
-        small_label_scale = 0.48
-        box_thickness = 1
+        # Overlay sizes scale with resolution so the look is consistent after
+        # the output is downscaled to ~1080p (4K is drawn ~2x larger, then the
+        # written video is downscaled, landing on the same on-screen weight).
+        draw_scale = max(annotated.shape[0], annotated.shape[1]) / 1920.0
+        if draw_scale < 1.0:
+            draw_scale = 1.0
+        label_font_scale = 0.55 * draw_scale
+        label_thickness = max(1, int(round(draw_scale)))
+        small_label_scale = 0.48 * draw_scale
+        box_thickness = max(1, int(round(draw_scale)))
         state_colors = {
             "active_moving": (0, 255, 0),
             "inactive_stationary": (128, 128, 128),
@@ -2593,13 +2653,13 @@ class OfflinePipeline:
             for idx in (0, 3, 4, 5, 6, 7, 8, 9, 10):
                 p = _kp(idx)
                 if p:
-                    cv2.circle(annotated, p, 3, pose_color, -1)
+                    cv2.circle(annotated, p, max(2, int(round(3 * draw_scale))), pose_color, -1)
             if ov.get("phone"):
                 pose_phone_active = True
                 for wri, ear in ((9, 3), (10, 4)):
                     pw, pe = _kp(wri), _kp(ear)
                     if pw and pe:
-                        cv2.line(annotated, pw, pe, phone_gesture_color, 2, cv2.LINE_AA)
+                        cv2.line(annotated, pw, pe, phone_gesture_color, max(2, int(round(2 * draw_scale))), cv2.LINE_AA)
             if ov.get("smoking") and ov.get("mouth_roi") is not None:
                 pose_smoking_active = True
                 mr = ov["mouth_roi"]
@@ -2612,15 +2672,17 @@ class OfflinePipeline:
             hud_entries.append(("TELEFON (pose jesti)", phone_gesture_color))
         if pose_smoking_active:
             hud_entries.append(("SIGARA (pose ROI)", smoke_box_color))
-        hud_y = 92
+        hud_pad = int(round(8 * draw_scale))
+        hud_x = int(round(14 * draw_scale))
+        hud_y = int(round(92 * draw_scale))
         for hud_text, hud_col in hud_entries:
             (tw, th), _ = cv2.getTextSize(hud_text, cv2.FONT_HERSHEY_SIMPLEX, label_font_scale, label_thickness)
-            cv2.rectangle(annotated, (14, hud_y - th - 8), (14 + tw + 12, hud_y + 8), (0, 0, 0), -1)
+            cv2.rectangle(annotated, (hud_x, hud_y - th - hud_pad), (hud_x + tw + 2 * hud_pad, hud_y + hud_pad), (0, 0, 0), -1)
             cv2.putText(
-                annotated, hud_text, (20, hud_y),
+                annotated, hud_text, (hud_x + hud_pad, hud_y),
                 cv2.FONT_HERSHEY_SIMPLEX, label_font_scale, hud_col, label_thickness, cv2.LINE_AA,
             )
-            hud_y += th + 18
+            hud_y += th + int(round(18 * draw_scale))
         if explanation_tags_by_track:
             summary_tags = []
             for track_id, tags in explanation_tags_by_track.items():
@@ -3242,6 +3304,8 @@ class OfflinePipeline:
                 # must not augment a phone frame. The main detector still drives
                 # the PRIMARY smoking label when smoking stands alone.
                 also_smoking = bool(analysis["strong_smoking_pose"])
+                weaving_bbox = source_vehicle_bbox if source_vehicle_bbox is not None else track.bbox
+                weaving = self._update_weaving(track.track_id, weaving_bbox)
                 derived_labels = self._build_derived_labels(
                     behavior_label=behavior_post.label,
                     face_orientation_label=face_orientation_label,
@@ -3249,6 +3313,7 @@ class OfflinePipeline:
                     kinematic_metrics=kinematic_metrics,
                     supporting_objects=list(phone_boxes_post) + list(smoking_boxes_post) + list(cabin_boxes_post),
                     also_smoking=also_smoking,
+                    weaving=weaving,
                 )
                 # Latch the track once a phone/cigarette behavior is confirmed,
                 # then keep dangerous_driving suppressed for it: an object-
@@ -3379,13 +3444,24 @@ class OfflinePipeline:
         return events, evidence_records
 
 
-def write_annotated_video(output_path: Path, frames: list[np.ndarray], fps: int = 10) -> None:
+def write_annotated_video(output_path: Path, frames: list[np.ndarray], fps: int = 10, max_long_side: int = 1920) -> None:
     if not frames:
         return
     output_path.parent.mkdir(parents=True, exist_ok=True)
     height, width = frames[0].shape[:2]
-    writer = cv2.VideoWriter(str(output_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+    # Downscale the evidence video to ~1080p class so files are ~4x smaller and
+    # encoding is faster; the overlay was drawn resolution-proportionally so it
+    # stays legible. Detection is unaffected (this is output-only).
+    scale = min(1.0, max_long_side / max(height, width))
+    out_w = int(round(width * scale))
+    out_h = int(round(height * scale))
+    out_w -= out_w % 2  # even dims for the codec
+    out_h -= out_h % 2
+    resize_out = (out_w, out_h) != (width, height)
+    writer = cv2.VideoWriter(str(output_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (out_w, out_h))
     for frame in frames:
+        if resize_out:
+            frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
         writer.write(frame)
     writer.release()
 
@@ -3557,6 +3633,7 @@ def run_offline_pipeline(
         dangerous_driving_speed_threshold_kmh=float(
             config.get("derived_label_rules", {}).get("dangerous_driving_speed_threshold_kmh", 12.0)
         ),
+        weaving_config=config.get("derived_label_rules", {}).get("weaving"),
         plate_metric_config=kinematics_config.get("plate_metric"),
         enable_async_scene_calibration=calibration_mode == "async",
         async_scene_calibration_bootstrap_frames=int(

@@ -84,6 +84,15 @@ Her video için `--output-dir` altında:
 Telefon ve sigara aynı anda görülebildiği için her ikisi de aynı olayda yer
 alabilir.
 
+`dangerous_driving`, araç hızı tehlikeli eşiği (varsayılan ≥ 12 km/h) aşarken
+bir pervasızlık işaretiyle birlikte üretilir: **yanal savrukluk (weaving)**,
+kabin içi dikkat dağıtıcı, kafa-yönü dışa dönük veya yorgunluk. Telefon/sigara
+nesnesi aktifken bu birincil ihlal sayılır ve `dangerous_driving` bastırılır.
+Weaving, aracın yanal konumunun (bbox merkezi / bbox genişliği = araç-genişliği
+birimi, perspektiften bağımsız) tehlikeli hızda sürekli ve büyük genlikli yön
+değiştirmesidir; hız-kapısı düşük-hız park manevrasını eler. Eşikler
+`derived_label_rules.weaving` altında ayarlanır.
+
 ## 5. Bileşenler
 
 | Görev | Model / Yöntem |
@@ -100,6 +109,7 @@ alabilir.
 | Yorgunluk | MediaPipe Face Landmarker (PERCLOS) |
 | Kabin nesnesi | YOLO-World (prompt tabanlı) |
 | Hız/yörünge | Plaka-metrik hız (Z = f·W / w_px) + fail-closed gating |
+| Tehlikeli sürüş | Hız eşiği (≥12 km/h) + yanal savrukluk (weaving) / dikkat işareti |
 
 ## 6. Tasarım İlkeleri
 
