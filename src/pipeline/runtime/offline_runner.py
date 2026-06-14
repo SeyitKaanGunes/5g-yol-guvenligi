@@ -2321,11 +2321,13 @@ class OfflinePipeline:
         face_orientation_by_track: dict[str, tuple[str, FaceOrientationResult]] | None = None,
         fatigue_by_track: dict[str, FatigueFrameMetrics] | None = None,
         kinematics_by_track: dict[str, KinematicMetrics] | None = None,
+        pose_overlay_by_track: dict[str, dict] | None = None,
     ) -> np.ndarray:
         annotated = frame.copy()
         face_orientation_by_track = face_orientation_by_track or {}
         fatigue_by_track = fatigue_by_track or {}
         kinematics_by_track = kinematics_by_track or {}
+        pose_overlay_by_track = pose_overlay_by_track or {}
         interesting_track_ids = {
             track_id
             for track_id, event in frame_events.items()
@@ -2567,6 +2569,57 @@ class OfflinePipeline:
                     label_thickness,
                     cv2.LINE_AA,
                 )
+        # Pose-gesture overlay: the driver skeleton + the gesture that triggered
+        # the behavior. Phone has no object box (the detector cannot see the
+        # occluded phone), so the hand-to-ear gesture IS the visible evidence;
+        # smoking draws its nose-anchored mouth ROI.
+        pose_color = (0, 255, 255)
+        phone_gesture_color = (255, 0, 255)
+        smoke_box_color = (0, 0, 255)
+        pose_phone_active = False
+        pose_smoking_active = False
+        for track_id, ov in pose_overlay_by_track.items():
+            kps = ov["kps"]
+
+            def _kp(i, _kps=kps):
+                x, y, c = _kps[i]
+                return (int(x), int(y)) if float(c) > 0.25 else None
+
+            for a, b in ((9, 7), (7, 5), (10, 8), (8, 6), (5, 6), (3, 0), (4, 0)):
+                pa, pb = _kp(a), _kp(b)
+                if pa and pb:
+                    cv2.line(annotated, pa, pb, pose_color, 2, cv2.LINE_AA)
+            for idx in (0, 3, 4, 5, 6, 7, 8, 9, 10):
+                p = _kp(idx)
+                if p:
+                    cv2.circle(annotated, p, 5, pose_color, -1)
+            if ov.get("phone"):
+                pose_phone_active = True
+                for wri, ear in ((9, 3), (10, 4)):
+                    pw, pe = _kp(wri), _kp(ear)
+                    if pw and pe:
+                        cv2.line(annotated, pw, pe, phone_gesture_color, 4, cv2.LINE_AA)
+            if ov.get("smoking") and ov.get("mouth_roi") is not None:
+                pose_smoking_active = True
+                mr = ov["mouth_roi"]
+                cv2.rectangle(annotated, (mr.x_min, mr.y_min), (mr.x_max, mr.y_max), smoke_box_color, 3)
+        # Pose-gesture legend as a top-left HUD, color-matched to the on-driver
+        # geometry (magenta hand->ear line = phone, red box = cigarette ROI).
+        # Kept clear of the face/fatigue labels that cluster around the head.
+        hud_entries = []
+        if pose_phone_active:
+            hud_entries.append(("TELEFON (pose jesti)", phone_gesture_color))
+        if pose_smoking_active:
+            hud_entries.append(("SIGARA (pose ROI)", smoke_box_color))
+        hud_y = 92
+        for hud_text, hud_col in hud_entries:
+            (tw, th), _ = cv2.getTextSize(hud_text, cv2.FONT_HERSHEY_SIMPLEX, label_font_scale, label_thickness)
+            cv2.rectangle(annotated, (14, hud_y - th - 8), (14 + tw + 12, hud_y + 8), (0, 0, 0), -1)
+            cv2.putText(
+                annotated, hud_text, (20, hud_y),
+                cv2.FONT_HERSHEY_SIMPLEX, label_font_scale, hud_col, label_thickness, cv2.LINE_AA,
+            )
+            hud_y += th + 18
         if explanation_tags_by_track:
             summary_tags = []
             for track_id, tags in explanation_tags_by_track.items():
@@ -2741,6 +2794,16 @@ class OfflinePipeline:
                     driver_anchor_tags = list(driver_anchor_tags) + ["smoking_pose_mouth"]
                 if strong_phone_pose:
                     driver_anchor_tags = list(driver_anchor_tags) + ["phone_call_pose_gesture"]
+                # Pose-gesture overlay data: phone (hand-to-ear) has no object box
+                # to draw because the detector cannot see the occluded phone, so
+                # the gesture itself is the only visual evidence; smoking gets its
+                # nose-anchored mouth ROI drawn. Captured in source coords.
+                pose_draw_kps = driver_pose.keypoints if driver_pose is not None else None
+                pose_draw_mouth_roi = None
+                if driver_pose is not None and strong_smoking_pose:
+                    _pose_hs = self._pose_head_scale(driver_pose.keypoints)
+                    if _pose_hs is not None:
+                        pose_draw_mouth_roi = self._pose_mouth_roi(driver_pose, _pose_hs, source_frame.shape)
                 # Any phone-call gesture frame (even before the label is
                 # confirmed) latches the track so a brief speed spike is not
                 # mislabeled dangerous_driving on a call clip; a true reckless
@@ -3042,6 +3105,8 @@ class OfflinePipeline:
                         "smoking_strong_pre": strong_smoking_pre,
                         "strong_phone_pose": strong_phone_pose,
                         "strong_smoking_pose": strong_smoking_pose,
+                        "pose_kps": pose_draw_kps,
+                        "pose_mouth_roi": pose_draw_mouth_roi,
                         "cabin_boxes_pre": cabin_boxes_pre,
                         "cabin_supporting_pre": cabin_supporting_pre,
                         "smoking_search_roi": smoking_search_roi,
@@ -3089,6 +3154,7 @@ class OfflinePipeline:
             plate_conf_by_track: dict[str, float] = {}
             supporting_objects_by_track: dict[str, list[ObjectDetectionResult]] = {}
             explanation_tags_by_track: dict[str, list[str]] = {}
+            pose_overlay_by_track: dict[str, dict] = {}
             for analysis in analyses:
                 track = analysis["track"]
                 source_vehicle_bbox = analysis["source_vehicle_bbox"]
@@ -3266,6 +3332,14 @@ class OfflinePipeline:
                 if combined_supporting:
                     supporting_objects_by_track[track.track_id] = combined_supporting
                 explanation_tags_by_track[track.track_id] = explanation_tags
+                pose_kps = analysis["pose_kps"]
+                if pose_kps is not None and (analysis["strong_phone_pose"] or analysis["strong_smoking_pose"]):
+                    pose_overlay_by_track[track.track_id] = {
+                        "kps": pose_kps,
+                        "phone": bool(analysis["strong_phone_pose"]),
+                        "smoking": bool(analysis["strong_smoking_pose"]),
+                        "mouth_roi": analysis["pose_mouth_roi"],
+                    }
 
             if collect_annotations:
                 self.annotated_frames.append(
@@ -3282,6 +3356,7 @@ class OfflinePipeline:
                         plate_conf_by_track=plate_conf_by_track,
                         supporting_objects_by_track=supporting_objects_by_track,
                         explanation_tags_by_track=explanation_tags_by_track,
+                        pose_overlay_by_track=pose_overlay_by_track,
                     )
                 )
         capture.release()
