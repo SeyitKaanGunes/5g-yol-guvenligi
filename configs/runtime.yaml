@@ -88,7 +88,7 @@
     "min_face_detection_confidence": 0.5,
     "min_face_presence_confidence": 0.5,
     "min_tracking_confidence": 0.5,
-    "eye_closed_threshold": 0.55,
+    "eye_closed_threshold": 0.62,
     "perclos_window_seconds": 5.0,
     "yellow_perclos_threshold": 0.30,
     "red_perclos_threshold": 0.35,
