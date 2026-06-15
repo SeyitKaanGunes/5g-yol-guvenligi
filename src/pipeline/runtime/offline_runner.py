@@ -655,6 +655,10 @@ class OfflinePipeline:
         self.weaving_amplitude_car_widths = float(weaving_settings.get("amplitude_car_widths", 0.6))
         self.weaving_smooth_window = max(3, int(weaving_settings.get("smooth_window", 7)))
         self._weaving_history: dict[str, deque[float]] = {}
+        # Per-track recent vehicle bbox widths, used to detect frame-exit clipping
+        # (an abrupt width collapse) so the trajectory is not corrupted by the
+        # truncated bbox as a vehicle leaves the frame.
+        self._kin_width_history: dict[str, deque[float]] = {}
         # Plate-metric speed: physically-grounded speed from the known plate width
         # (Z = f*W/w_px), independent of the zebra/gate ground-plane calibration.
         # When it yields a confident estimate it is preferred over the gate speed;
@@ -1326,6 +1330,7 @@ class OfflinePipeline:
             phone_pose_history.clear()
         self._object_behavior_tracks.discard(track_id)
         self._weaving_history.pop(track_id, None)
+        self._kin_width_history.pop(track_id, None)
         smoking_history = self.smoking_history.get(track_id)
         if smoking_history is not None:
             smoking_history.clear()
@@ -1961,6 +1966,33 @@ class OfflinePipeline:
             (vehicle_bbox.x_min + vehicle_bbox.x_max) / 2.0,
             float(vehicle_bbox.y_max),
         )
+        # Frame-exit clipping guard: when a vehicle leaves the frame its bbox is
+        # truncated by the boundary, so the width collapses abruptly and the
+        # contact point lurches sideways. Detect the abrupt width collapse (vs
+        # the recent median, coordinate-system agnostic) and freeze the
+        # trajectory for that frame instead of drawing a spurious lateral jump
+        # and feeding a corrupt point into speed/trajectory.
+        width = float(vehicle_bbox.x_max - vehicle_bbox.x_min)
+        width_history = self._kin_width_history.setdefault(track_id, deque(maxlen=5))
+        exiting_clip = len(width_history) >= 3 and width < 0.85 * float(np.median(width_history))
+        width_history.append(width)
+        if exiting_clip:
+            return KinematicMetrics(
+                valid=False,
+                speed_valid=False,
+                speed_status="suppressed_exiting_frame",
+                calibration_confidence=float(self.scene_calibration.confidence),
+                image_point=(int(round(image_point[0])), int(round(image_point[1]))),
+                image_trail=[
+                    (int(round(point[0])), int(round(point[1])))
+                    for _ts, point in self.pending_contact_history.get(track_id, [])
+                ],
+                world_point_m=None,
+                heading_deg=None,
+                speed_kmh=None,
+                gate_id=None,
+                trajectory_reason="exiting_frame_clip",
+            )
         self._record_pending_contact_point(
             track_id=track_id,
             image_point=image_point,
