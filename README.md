@@ -10,8 +10,6 @@ Her kritik olay; zaman damgası, frame, `track_id`, bbox, confidence ve açıkla
 etiketleriyle (`events.jsonl` / `evidence.jsonl`) kanıtlanabilir biçimde
 kaydedilir; ayrıca görsel kanıt için `annotated.mp4` üretilir.
 
-Mimari ayrıntılar için bkz. [`PIPELINE.md`](PIPELINE.md).
-
 ---
 
 ## 1. Kurulum
