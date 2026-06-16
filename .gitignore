@@ -31,5 +31,9 @@ downloads/
 *.zip
 *.rar
 
+# Report drafts and competition-provided documents (kept local, not in repo)
+*.docx
+*.pdf
+
 # OS noise
 desktop.ini
