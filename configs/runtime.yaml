@@ -138,6 +138,7 @@
   },
   "derived_label_rules": {
     "dangerous_driving_speed_threshold_kmh": 12.0,
+    "_dangerous_speed_note": "Sahneye gore ayarlanabilir esik (park alani ~8, sehir-ici ~12, otoyol ~25 km/h). dangerous_driving icin GEREKLI kosuldur ama TEK BASINA YETERLI DEGILDIR: ayrica weaving/dikkat-dagink/kabin/yorgunluk isaretlerinden en az biri gerekir.",
     "weaving": {
       "enabled": true,
       "min_reversals": 3,

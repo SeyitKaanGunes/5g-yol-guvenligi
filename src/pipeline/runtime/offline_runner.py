@@ -2293,19 +2293,27 @@ class OfflinePipeline:
                 deduped.append(tag)
         return deduped
 
-    def _update_weaving(self, track_id: str, vehicle_bbox: BoundingBox | None) -> bool:
+    def _update_weaving(self, track_id: str, vehicle_bbox: BoundingBox | None, frame_width: int | None = None) -> bool:
         """Track lateral weaving and report whether the swerve threshold is met.
 
         Lateral position is the bbox center normalized by bbox width (car-width
-        units), so the metric is invariant to how near/far the vehicle is. The
-        normalized history accumulates per track; a confirmed reversal is a
-        smoothed lateral direction change whose swing exceeds the amplitude gate.
-        Returns True once at least `weaving_min_reversals` such swings exist.
+        units). To make it depth-invariant the center is taken relative to the
+        principal point (~frame center): for a pinhole camera (cx - W/2)/w = X/W
+        (the real lateral offset in car-widths), independent of range. Without this
+        centering, raw cx/w carries a distance-dependent term that drifts as the
+        vehicle approaches and can manufacture spurious reversals; centering keeps
+        weaving driven by genuine lateral swerving. Falls back to raw cx/w when the
+        frame width is unknown. The normalized history accumulates per track; a
+        confirmed reversal is a smoothed lateral direction change whose swing
+        exceeds the amplitude gate. Returns True once at least
+        `weaving_min_reversals` such swings exist.
         """
         if not self.weaving_enabled or vehicle_bbox is None:
             return False
         width = max(1.0, float(vehicle_bbox.x_max - vehicle_bbox.x_min))
         center_x = (vehicle_bbox.x_min + vehicle_bbox.x_max) / 2.0
+        if frame_width:
+            center_x -= float(frame_width) / 2.0
         history = self._weaving_history.setdefault(track_id, deque(maxlen=256))
         history.append(center_x / width)
         if len(history) < self.weaving_smooth_window:
@@ -3337,7 +3345,7 @@ class OfflinePipeline:
                 # the PRIMARY smoking label when smoking stands alone.
                 also_smoking = bool(analysis["strong_smoking_pose"])
                 weaving_bbox = source_vehicle_bbox if source_vehicle_bbox is not None else track.bbox
-                weaving = self._update_weaving(track.track_id, weaving_bbox)
+                weaving = self._update_weaving(track.track_id, weaving_bbox, frame_width=source_frame.shape[1])
                 derived_labels = self._build_derived_labels(
                     behavior_label=behavior_post.label,
                     face_orientation_label=face_orientation_label,
