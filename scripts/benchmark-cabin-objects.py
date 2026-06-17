@@ -241,6 +241,10 @@ def benchmark_video(
     exclusion_iou_threshold = float(benchmark_config["exclusion_iou_threshold"])
     disabled_labels = {str(label) for label in benchmark_config.get("disabled_labels", [])}
     min_stable_frames = int(benchmark_config.get("min_stable_frames", 1))
+    label_min_stable_frames = {
+        str(label): max(1, int(frames))
+        for label, frames in dict(benchmark_config.get("label_min_stable_frames", {})).items()
+    }
     max_box_area_ratio = (
         float(benchmark_config["max_box_area_ratio"]) if benchmark_config.get("max_box_area_ratio") is not None else None
     )
@@ -338,7 +342,8 @@ def benchmark_video(
                 seen_streak_keys.add(streak_key)
             for box in cabin_boxes:
                 streak_key = (track.track_id, box.label)
-                if active_label_streaks.get(streak_key, 0) >= min_stable_frames:
+                required_stable_frames = label_min_stable_frames.get(box.label, min_stable_frames)
+                if active_label_streaks.get(streak_key, 0) >= required_stable_frames:
                     stable_cabin_boxes.append(box)
             combined_supporting_by_track[track.track_id].extend(phone_boxes)
             combined_supporting_by_track[track.track_id].extend(stable_cabin_boxes)

@@ -109,9 +109,18 @@ class PlateRuntimeState:
 
 @dataclass(slots=True)
 class CabinCacheState:
-    boxes: list[ObjectDetectionResult] = field(default_factory=list)
-    records: list[SupportingObjectRecord] = field(default_factory=list)
+    objects: list["CabinCacheObject"] = field(default_factory=list)
     expires_at_ms: int = 0
+
+
+@dataclass(slots=True)
+class CabinCacheObject:
+    label: str
+    confidence: float
+    rel_x_min: float
+    rel_y_min: float
+    rel_x_max: float
+    rel_y_max: float
 
 
 @dataclass(slots=True)
@@ -469,6 +478,7 @@ class OfflinePipeline:
         cabin_disabled_labels: set[str] | None = None,
         cabin_exclusion_iou_threshold: float = 0.15,
         cabin_min_stable_frames: int = 1,
+        cabin_label_min_stable_frames: dict[str, int] | None = None,
         cabin_max_box_area_ratio: float | None = None,
         cabin_max_box_width_ratio: float | None = None,
         cabin_max_box_height_ratio: float | None = None,
@@ -619,7 +629,11 @@ class OfflinePipeline:
         self.locked_ocr_interval_frames = max(1, int(locked_ocr_interval_frames))
         self.cabin_disabled_labels = cabin_disabled_labels or set()
         self.cabin_exclusion_iou_threshold = cabin_exclusion_iou_threshold
-        self.cabin_min_stable_frames = cabin_min_stable_frames
+        self.cabin_min_stable_frames = max(1, int(cabin_min_stable_frames))
+        self.cabin_label_min_stable_frames = {
+            str(label): max(1, int(frames))
+            for label, frames in (cabin_label_min_stable_frames or {}).items()
+        }
         self.cabin_max_box_area_ratio = cabin_max_box_area_ratio
         self.cabin_max_box_width_ratio = cabin_max_box_width_ratio
         self.cabin_max_box_height_ratio = cabin_max_box_height_ratio
@@ -1856,13 +1870,72 @@ class OfflinePipeline:
             self.cabin_label_streaks[streak_key] = self.cabin_label_streaks.get(streak_key, 0) + 1
             seen_label_keys.add(streak_key)
         for box in filtered_boxes:
-            if self.cabin_label_streaks.get((track_id, box.label), 0) >= self.cabin_min_stable_frames:
+            required_stable_frames = self.cabin_label_min_stable_frames.get(
+                box.label,
+                self.cabin_min_stable_frames,
+            )
+            if self.cabin_label_streaks.get((track_id, box.label), 0) >= required_stable_frames:
                 stable_boxes.append(box)
         records = [
             SupportingObjectRecord(label=box.label, confidence=box.confidence, bbox=box.bbox)
             for box in stable_boxes
         ]
         return stable_boxes, records
+
+    def _make_cabin_cache(
+        self,
+        boxes: list[ObjectDetectionResult],
+        vehicle_bbox: BoundingBox,
+        *,
+        expires_at_ms: int,
+    ) -> CabinCacheState:
+        vehicle_width = float(vehicle_bbox.x_max - vehicle_bbox.x_min)
+        vehicle_height = float(vehicle_bbox.y_max - vehicle_bbox.y_min)
+        if vehicle_width <= 0.0 or vehicle_height <= 0.0:
+            return CabinCacheState(expires_at_ms=expires_at_ms)
+        objects = [
+            CabinCacheObject(
+                label=box.label,
+                confidence=float(box.confidence),
+                rel_x_min=(box.bbox.x_min - vehicle_bbox.x_min) / vehicle_width,
+                rel_y_min=(box.bbox.y_min - vehicle_bbox.y_min) / vehicle_height,
+                rel_x_max=(box.bbox.x_max - vehicle_bbox.x_min) / vehicle_width,
+                rel_y_max=(box.bbox.y_max - vehicle_bbox.y_min) / vehicle_height,
+            )
+            for box in boxes
+        ]
+        return CabinCacheState(objects=objects, expires_at_ms=expires_at_ms)
+
+    def _project_cabin_cache(
+        self,
+        cache: CabinCacheState,
+        vehicle_bbox: BoundingBox,
+    ) -> tuple[list[ObjectDetectionResult], list[SupportingObjectRecord]]:
+        vehicle_width = float(vehicle_bbox.x_max - vehicle_bbox.x_min)
+        vehicle_height = float(vehicle_bbox.y_max - vehicle_bbox.y_min)
+        if vehicle_width <= 0.0 or vehicle_height <= 0.0:
+            return [], []
+        boxes: list[ObjectDetectionResult] = []
+        for obj in cache.objects:
+            x_min = int(round(vehicle_bbox.x_min + obj.rel_x_min * vehicle_width))
+            y_min = int(round(vehicle_bbox.y_min + obj.rel_y_min * vehicle_height))
+            x_max = int(round(vehicle_bbox.x_min + obj.rel_x_max * vehicle_width))
+            y_max = int(round(vehicle_bbox.y_min + obj.rel_y_max * vehicle_height))
+            x_min = max(vehicle_bbox.x_min, min(vehicle_bbox.x_max - 1, x_min))
+            y_min = max(vehicle_bbox.y_min, min(vehicle_bbox.y_max - 1, y_min))
+            x_max = max(x_min + 1, min(vehicle_bbox.x_max, x_max))
+            y_max = max(y_min + 1, min(vehicle_bbox.y_max, y_max))
+            box = ObjectDetectionResult(
+                label=obj.label,
+                confidence=obj.confidence,
+                bbox=BoundingBox(x_min=x_min, y_min=y_min, x_max=x_max, y_max=y_max),
+            )
+            boxes.append(box)
+        records = [
+            SupportingObjectRecord(label=box.label, confidence=box.confidence, bbox=box.bbox)
+            for box in boxes
+        ]
+        return boxes, records
 
     def _predict_face_orientation(
         self,
@@ -3159,9 +3232,9 @@ class OfflinePipeline:
                     for stale_key in stale_track_cabin_keys:
                         self.cabin_label_streaks.pop(stale_key, None)
                     if cabin_boxes_pre:
-                        self.cabin_cache[track_id] = CabinCacheState(
-                            boxes=list(cabin_boxes_pre),
-                            records=list(cabin_supporting_pre),
+                        self.cabin_cache[track_id] = self._make_cabin_cache(
+                            cabin_boxes_pre,
+                            source_vehicle_bbox,
                             expires_at_ms=frame_timestamp_ms + cabin_cache_ttl_ms,
                         )
                     elif self.cabin_cache.get(track_id) is not None and self.cabin_cache[track_id].expires_at_ms < frame_timestamp_ms:
@@ -3169,8 +3242,10 @@ class OfflinePipeline:
                 else:
                     cached_cabin = self.cabin_cache.get(track_id)
                     if cached_cabin is not None and cached_cabin.expires_at_ms >= frame_timestamp_ms:
-                        cabin_boxes_pre = list(cached_cabin.boxes)
-                        cabin_supporting_pre = list(cached_cabin.records)
+                        cabin_boxes_pre, cabin_supporting_pre = self._project_cabin_cache(
+                            cached_cabin,
+                            source_vehicle_bbox,
+                        )
                     else:
                         if cached_cabin is not None:
                             self.cabin_cache.pop(track_id, None)
@@ -3638,6 +3713,10 @@ def run_offline_pipeline(
         cabin_disabled_labels={str(label) for label in cabin_object_config.get("disabled_labels", [])},
         cabin_exclusion_iou_threshold=float(cabin_object_config["exclusion_iou_threshold"]),
         cabin_min_stable_frames=int(cabin_object_config.get("min_stable_frames", 1)),
+        cabin_label_min_stable_frames={
+            str(label): int(frames)
+            for label, frames in dict(cabin_object_config.get("label_min_stable_frames", {})).items()
+        },
         cabin_max_box_area_ratio=(
             float(cabin_object_config["max_box_area_ratio"])
             if cabin_object_config.get("max_box_area_ratio") is not None

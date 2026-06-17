@@ -796,6 +796,69 @@ def test_offline_pipeline_adds_cabin_supporting_objects_without_changing_behavio
     assert any("cabin:toy" in record.derived_labels for record in evidence)
 
 
+def test_cabin_label_specific_stability_overrides_global_gate() -> None:
+    frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    vehicle_bbox = BoundingBox(x_min=10, y_min=10, x_max=150, y_max=110)
+
+    strict = _build_pipeline(
+        cabin_object_detector=FakeCabinObjectDetector("always"),
+        cabin_min_stable_frames=3,
+    )
+    strict_boxes, strict_records = strict._detect_cabin_supporting_objects(
+        track_id="1",
+        frame=frame,
+        vehicle_bbox=vehicle_bbox,
+        face_anchor_bbox=None,
+        driver_roi_bbox=None,
+        phone_search_roi=None,
+        mouth_roi=None,
+        phone_boxes=[],
+        cigarette_boxes=[],
+        seen_label_keys=set(),
+    )
+    assert strict_boxes == []
+    assert strict_records == []
+
+    override = _build_pipeline(
+        cabin_object_detector=FakeCabinObjectDetector("always"),
+        cabin_min_stable_frames=3,
+        cabin_label_min_stable_frames={"cabin:toy": 1},
+    )
+    boxes, records = override._detect_cabin_supporting_objects(
+        track_id="1",
+        frame=frame,
+        vehicle_bbox=vehicle_bbox,
+        face_anchor_bbox=None,
+        driver_roi_bbox=None,
+        phone_search_roi=None,
+        mouth_roi=None,
+        phone_boxes=[],
+        cigarette_boxes=[],
+        seen_label_keys=set(),
+    )
+    assert [box.label for box in boxes] == ["cabin:toy"]
+    assert [record.label for record in records] == ["cabin:toy"]
+
+
+def test_cabin_cache_reprojects_boxes_to_current_vehicle_bbox() -> None:
+    pipeline = _build_pipeline()
+    previous_vehicle = BoundingBox(x_min=100, y_min=100, x_max=300, y_max=300)
+    current_vehicle = BoundingBox(x_min=200, y_min=130, x_max=500, y_max=430)
+    original_box = ObjectDetectionResult(
+        label="cabin:toy",
+        confidence=0.42,
+        bbox=BoundingBox(x_min=150, y_min=220, x_max=210, y_max=260),
+    )
+
+    cache = pipeline._make_cabin_cache([original_box], previous_vehicle, expires_at_ms=2000)
+    boxes, records = pipeline._project_cabin_cache(cache, current_vehicle)
+
+    assert len(boxes) == 1
+    assert boxes[0].bbox == BoundingBox(x_min=275, y_min=310, x_max=365, y_max=370)
+    assert records[0].bbox == boxes[0].bbox
+    assert boxes[0].bbox != original_box.bbox
+
+
 def test_offline_pipeline_adds_fatigue_tag_without_changing_behavior(tmp_path: Path) -> None:
     video_path = tmp_path / "video_fatigue.mp4"
     _write_video(video_path)

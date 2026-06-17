@@ -18,6 +18,9 @@ CABIN_OBJECT_PROMPTS = [
     "handbag",
     "tissue box",
     "tablet",
+    "plush toy",
+    "teddy bear",
+    "stuffed animal",
     "jacket",
     "umbrella",
 ]
@@ -36,6 +39,9 @@ _CANONICAL_LABEL_MAP = {
     "tablet": "cabin:tablet",
     "laptop": "cabin:laptop",
     "toy": "cabin:toy",
+    "plush toy": "cabin:toy",
+    "teddy bear": "cabin:toy",
+    "stuffed animal": "cabin:toy",
     "child seat": "cabin:child_seat",
     "helmet": "cabin:helmet",
     "jacket": "cabin:jacket",
@@ -71,6 +77,7 @@ class CabinObjectFilterStats:
     rejected_overlap: int = 0
     rejected_geometry: int = 0
     rejected_disabled: int = 0
+    rejected_duplicate: int = 0
     post_filter_overlap_violations: int = 0
 
 
@@ -134,6 +141,25 @@ def build_cabin_exclusion_regions(
     return regions
 
 
+def _deduplicate_canonical_boxes(
+    detections: list[ObjectDetectionResult],
+    *,
+    iou_threshold: float = 0.85,
+) -> tuple[list[ObjectDetectionResult], int]:
+    kept: list[ObjectDetectionResult] = []
+    rejected = 0
+    for detection in sorted(detections, key=lambda item: item.confidence, reverse=True):
+        duplicate = any(
+            detection.label == existing.label and bbox_iou(detection.bbox, existing.bbox) >= iou_threshold
+            for existing in kept
+        )
+        if duplicate:
+            rejected += 1
+            continue
+        kept.append(detection)
+    return kept, rejected
+
+
 def filter_cabin_object_detections(
     detections: list[ObjectDetectionResult],
     exclusion_regions: list[BoundingBox],
@@ -187,6 +213,7 @@ def filter_cabin_object_detections(
                 bbox=detection.bbox,
             )
         )
+    filtered, stats.rejected_duplicate = _deduplicate_canonical_boxes(filtered)
     stats.kept_count = len(filtered)
     stats.post_filter_overlap_violations = sum(
         1

@@ -11,6 +11,8 @@ def test_normalize_cabin_label_maps_known_labels() -> None:
     assert normalize_cabin_label("tissue box") == "cabin:tissue_box"
     assert normalize_cabin_label("child-seat") == "cabin:child_seat"
     assert normalize_cabin_label("Hand Bag") == "cabin:handbag"
+    assert normalize_cabin_label("plush toy") == "cabin:toy"
+    assert normalize_cabin_label("Teddy Bear") == "cabin:toy"
 
 
 def test_normalize_cabin_label_rejects_blacklist() -> None:
@@ -98,3 +100,27 @@ def test_filter_cabin_object_detections_rejects_geometry_and_disabled_labels() -
     assert [box.label for box in filtered] == ["cabin:toy"]
     assert stats.rejected_disabled == 1
     assert stats.rejected_geometry == 1
+
+
+def test_filter_cabin_object_detections_deduplicates_synonym_boxes() -> None:
+    teddy_bear = ObjectDetectionResult(
+        label="teddy bear",
+        confidence=0.72,
+        bbox=BoundingBox(x_min=50, y_min=50, x_max=100, y_max=100),
+    )
+    plush_toy = ObjectDetectionResult(
+        label="plush toy",
+        confidence=0.61,
+        bbox=BoundingBox(x_min=51, y_min=51, x_max=101, y_max=101),
+    )
+
+    filtered, stats = filter_cabin_object_detections(
+        [plush_toy, teddy_bear],
+        [],
+        exclusion_iou_threshold=0.15,
+    )
+
+    assert len(filtered) == 1
+    assert filtered[0].label == "cabin:toy"
+    assert filtered[0].confidence == 0.72
+    assert stats.rejected_duplicate == 1

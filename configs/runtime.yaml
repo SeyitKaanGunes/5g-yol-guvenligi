@@ -210,7 +210,7 @@
   },
   "cabin_object_detector": {
     "model_path": "yolov8s-world.pt",
-    "score_threshold": 0.30,
+    "score_threshold": 0.25,
     "image_size": 768,
     "prompts": [
       "bottle",
@@ -221,6 +221,9 @@
       "handbag",
       "tissue box",
       "tablet",
+      "plush toy",
+      "teddy bear",
+      "stuffed animal",
       "jacket",
       "umbrella"
     ],
@@ -239,10 +242,12 @@
       "cabin:helmet",
       "cabin:box",
       "cabin:book",
-      "cabin:paper",
-      "cabin:toy"
+      "cabin:paper"
     ],
     "min_stable_frames": 3,
+    "label_min_stable_frames": {
+      "cabin:toy": 1
+    },
     "exclusion_iou_threshold": 0.15,
     "max_box_area_ratio": 0.20,
     "max_box_width_ratio": 0.55,
