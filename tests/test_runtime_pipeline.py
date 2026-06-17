@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from pipeline.runtime.components import BehaviorResult, FaceAnchorResult, FaceFatigueResult, FaceOrientationResult, ObjectDetectionResult, OCRResult, PosePerson
+from pipeline.runtime.motion_weaving import MotionWeavingResult
 import pipeline.runtime.offline_runner as offline_runner
 from pipeline.runtime.offline_runner import OfflinePipeline, RuntimeModelCache, run_live_replay_pipeline, run_offline_pipeline, write_annotated_video
 from pipeline.runtime.qod import QodScorer
@@ -592,6 +593,26 @@ def _write_video(path: Path, frame_count: int = 24) -> None:
     writer.release()
 
 
+def _speed_metric_at(image_x: float, *, speed_kmh: float = 18.0) -> SpeedGateMetrics:
+    return SpeedGateMetrics(
+        valid=True,
+        speed_valid=True,
+        speed_status="valid",
+        calibration_confidence=0.80,
+        image_point=(image_x, 200.0),
+        image_trail=[],
+        world_point_m=(0.0, 0.0),
+        heading_deg=None,
+        speed_kmh=speed_kmh,
+        gate_id=1,
+        trajectory_reason=None,
+    )
+
+
+def _weaving_result(*signals: str) -> MotionWeavingResult:
+    return MotionWeavingResult(active=True, signals=signals or ("lateral_oscillation",))
+
+
 def _build_pipeline(**overrides) -> OfflinePipeline:
     defaults = {
         "vehicle_detector": FakeVehicleDetector("smoking"),
@@ -797,7 +818,7 @@ def test_offline_pipeline_adds_fatigue_tag_without_changing_behavior(tmp_path: P
     assert pipeline.fatigue_metrics
 
 
-def test_offline_pipeline_marks_dangerous_driving_from_speed_plus_distraction() -> None:
+def test_offline_pipeline_marks_dangerous_driving_from_speed_plus_weaving_only() -> None:
     pipeline = _build_pipeline(dangerous_driving_speed_threshold_kmh=12.0)
     high_confidence_warming_speed = SpeedGateMetrics(
         valid=True,
@@ -814,9 +835,11 @@ def test_offline_pipeline_marks_dangerous_driving_from_speed_plus_distraction() 
     labels_without_valid_speed = pipeline._build_derived_labels(
         behavior_label="normal",
         face_orientation_label="sag",
+        attention_off_center=False,
         fatigue_metrics=None,
         kinematic_metrics=high_confidence_warming_speed,
         supporting_objects=[],
+        weaving_result=_weaving_result(),
     )
     assert "dangerous_driving" not in labels_without_valid_speed
 
@@ -832,14 +855,139 @@ def test_offline_pipeline_marks_dangerous_driving_from_speed_plus_distraction() 
         speed_kmh=17.8,
         gate_id=1,
     )
-    labels_with_speed_risk = pipeline._build_derived_labels(
+    labels_from_attention_only = pipeline._build_derived_labels(
         behavior_label="normal",
         face_orientation_label="sag",
+        attention_off_center=True,
         fatigue_metrics=None,
         kinematic_metrics=valid_speed,
         supporting_objects=[],
     )
-    assert "dangerous_driving" in labels_with_speed_risk
+    assert "driver_attention_off_center" in labels_from_attention_only
+    assert "dangerous_driving" not in labels_from_attention_only
+
+    labels_from_cabin_only = pipeline._build_derived_labels(
+        behavior_label="normal",
+        face_orientation_label=None,
+        attention_off_center=False,
+        fatigue_metrics=None,
+        kinematic_metrics=valid_speed,
+        supporting_objects=[
+            ObjectDetectionResult(
+                label="cabin:toy",
+                confidence=0.42,
+                bbox=BoundingBox(x_min=10, y_min=10, x_max=40, y_max=40),
+            )
+        ],
+    )
+    assert "cabin_distraction_present" in labels_from_cabin_only
+    assert "dangerous_driving" not in labels_from_cabin_only
+
+    labels_with_weaving = pipeline._build_derived_labels(
+        behavior_label="normal",
+        face_orientation_label="sag",
+        attention_off_center=True,
+        fatigue_metrics=None,
+        kinematic_metrics=valid_speed,
+        supporting_objects=[],
+        weaving_result=_weaving_result(),
+    )
+    assert "dangerous_driving" in labels_with_weaving
+
+
+def test_attention_off_center_requires_sustained_yaw() -> None:
+    pipeline = _build_pipeline(attention_min_duration_s=0.7)
+
+    assert pipeline._update_attention_off_center("1", "sag", 1000) is False
+    assert pipeline._update_attention_off_center("1", "sag", 1500) is False
+    assert pipeline._update_attention_off_center("1", "sag", 1700) is True
+    assert pipeline._update_attention_off_center("1", "on", 1800) is False
+    assert pipeline._update_attention_off_center("1", "sag", 1900) is False
+
+
+def test_explanation_tags_add_attention_only_after_sustain_gate() -> None:
+    pipeline = _build_pipeline()
+
+    raw_face_tags = pipeline._build_explanation_tags(
+        behavior_label="normal",
+        qod_reason="none",
+        driver_anchor_tags=[],
+        face_orientation_label="sag",
+        attention_off_center=False,
+        fatigue_metrics=None,
+        kinematic_metrics=None,
+        direct_phone=False,
+        direct_cigarette=False,
+        inactive_present=False,
+    )
+    assert "face_dir:sag" in raw_face_tags
+    assert "driver_attention_off_center" not in raw_face_tags
+
+    sustained_tags = pipeline._build_explanation_tags(
+        behavior_label="normal",
+        qod_reason="none",
+        driver_anchor_tags=[],
+        face_orientation_label="sag",
+        attention_off_center=True,
+        fatigue_metrics=None,
+        kinematic_metrics=None,
+        direct_phone=False,
+        direct_cigarette=False,
+        inactive_present=False,
+    )
+    assert "driver_attention_off_center" in sustained_tags
+
+
+def test_dangerous_driving_sustain_gate_requires_duration() -> None:
+    pipeline = _build_pipeline(dangerous_min_duration_s=0.7)
+    labels = ["normal", "dangerous_driving", "speed_kmh:18.0"]
+
+    assert pipeline._apply_dangerous_sustain_gate("1", labels, 1000) == ["normal", "speed_kmh:18.0"]
+    assert pipeline._apply_dangerous_sustain_gate("1", labels, 1500) == ["normal", "speed_kmh:18.0"]
+    assert pipeline._apply_dangerous_sustain_gate("1", labels, 1700) == labels
+    assert pipeline._apply_dangerous_sustain_gate("1", ["normal"], 1800) == ["normal"]
+    assert pipeline._apply_dangerous_sustain_gate("1", labels, 1900) == ["normal", "speed_kmh:18.0"]
+
+
+def test_explanation_tags_mark_weaving_motion() -> None:
+    pipeline = _build_pipeline()
+
+    tags = pipeline._build_explanation_tags(
+        behavior_label="normal",
+        qod_reason="none",
+        driver_anchor_tags=[],
+        face_orientation_label=None,
+        attention_off_center=False,
+        fatigue_metrics=None,
+        kinematic_metrics=_speed_metric_at(100.0, speed_kmh=18.0),
+        direct_phone=False,
+        direct_cigarette=False,
+        inactive_present=False,
+        weaving_result=_weaving_result("rapid_swerving"),
+    )
+
+    assert "trajectory:weaving" in tags
+    assert "trajectory:weaving:rapid_swerving" in tags
+
+
+def test_explanation_tags_do_not_mark_weaving_below_speed_gate() -> None:
+    pipeline = _build_pipeline()
+
+    tags = pipeline._build_explanation_tags(
+        behavior_label="normal",
+        qod_reason="none",
+        driver_anchor_tags=[],
+        face_orientation_label=None,
+        attention_off_center=False,
+        fatigue_metrics=None,
+        kinematic_metrics=_speed_metric_at(100.0, speed_kmh=8.0),
+        direct_phone=False,
+        direct_cigarette=False,
+        inactive_present=False,
+        weaving_result=_weaving_result(),
+    )
+
+    assert "trajectory:weaving" not in tags
 
 
 def test_build_derived_labels_emits_phone_and_smoking_together() -> None:
@@ -867,6 +1015,53 @@ def test_build_derived_labels_emits_phone_and_smoking_together() -> None:
         supporting_objects=[],
     )
     assert labels_phone_only == ["phone_call"]
+
+
+def test_phone_primary_suppresses_attention_support_label() -> None:
+    pipeline = _build_pipeline()
+
+    phone_labels = pipeline._build_derived_labels(
+        behavior_label="phone_call",
+        face_orientation_label="sag",
+        attention_off_center=True,
+        fatigue_metrics=None,
+        kinematic_metrics=None,
+        supporting_objects=[],
+    )
+    assert "phone_call" in phone_labels
+    assert "driver_attention_off_center" not in phone_labels
+
+    smoking_labels = pipeline._build_derived_labels(
+        behavior_label="smoking",
+        face_orientation_label="sag",
+        attention_off_center=True,
+        fatigue_metrics=None,
+        kinematic_metrics=None,
+        supporting_objects=[],
+    )
+    assert "smoking" in smoking_labels
+    assert "driver_attention_off_center" in smoking_labels
+
+
+def test_phone_primary_suppresses_attention_explanation_tag() -> None:
+    pipeline = _build_pipeline()
+
+    tags = pipeline._build_explanation_tags(
+        behavior_label="phone_call",
+        qod_reason="none",
+        driver_anchor_tags=[],
+        face_orientation_label="sag",
+        attention_off_center=True,
+        fatigue_metrics=None,
+        kinematic_metrics=None,
+        direct_phone=True,
+        direct_cigarette=False,
+        inactive_present=False,
+    )
+
+    assert "face_dir:sag" in tags
+    assert "direct_cell_phone" in tags
+    assert "driver_attention_off_center" not in tags
 
 
 def test_offline_pipeline_stays_normal_without_cigarette(tmp_path: Path) -> None:

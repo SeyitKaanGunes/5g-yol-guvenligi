@@ -64,7 +64,6 @@ class ByteTrackAdapter:
         new_track_thresh: float,
         match_thresh: float,
         track_buffer: int,
-        frame_rate: int = 30,
     ) -> None:
         try:
             from ultralytics.engine.results import Boxes
@@ -81,7 +80,7 @@ class ByteTrackAdapter:
             track_buffer=track_buffer,
             fuse_score=True,
         )
-        self.tracker = BYTETracker(args=args, frame_rate=frame_rate)
+        self.tracker = BYTETracker(args=args)
 
     def update(self, detections, frame_shape: tuple[int, int] | tuple[int, int, int]):  # noqa: ANN001
         frame_height = int(frame_shape[0])

@@ -62,7 +62,12 @@ def _write_json_lines(path: Path, records: list[dict[str, object]]) -> None:
             handle.write("\n")
 
 
-def build_pipeline(config_path: Path, model_path: Path, score_threshold: float | None = None) -> OfflinePipeline:
+def build_pipeline(
+    config_path: Path,
+    model_path: Path,
+    score_threshold: float | None = None,
+    class_name: str | None = None,
+) -> OfflinePipeline:
     config = load_yaml(config_path)
     tracker_config = config["tracker"]
     vehicle_config = config["vehicle_detector"]
@@ -91,7 +96,7 @@ def build_pipeline(config_path: Path, model_path: Path, score_threshold: float |
             model_path=model_path,
             score_threshold=float(phone_config["score_threshold"]) if score_threshold is None else float(score_threshold),
             image_size=int(phone_config["image_size"]),
-            class_name=str(phone_config["class_name"]),
+            class_name=str(phone_config["class_name"]) if class_name is None else class_name,
         ),
         smoking_detector=NoopSmokingDetector(),
         cabin_object_detector=NoopCabinObjectDetector(),
@@ -300,9 +305,15 @@ def main() -> None:
     parser.add_argument("--output-dir", default="artifacts/eval/phone_yolo26m_v1")
     parser.add_argument("--inputs", nargs="+", default=["video_1.mp4", "video_2.mp4", "video_3.mp4"])
     parser.add_argument("--score-threshold", type=float, default=None)
+    parser.add_argument("--class-name", default=None)
     args = parser.parse_args()
 
-    pipeline = build_pipeline(Path(args.config), Path(args.model), score_threshold=args.score_threshold)
+    pipeline = build_pipeline(
+        Path(args.config),
+        Path(args.model),
+        score_threshold=args.score_threshold,
+        class_name=args.class_name,
+    )
     summaries: list[dict[str, object]] = []
     for input_item in args.inputs:
         input_path = Path(input_item)

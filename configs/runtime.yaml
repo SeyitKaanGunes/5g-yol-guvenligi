@@ -75,11 +75,12 @@
     "model_family": "sixdrepnet",
     "model_path": "artifacts/models/face_orientation/6DRepNet_300W_LP_AFLW2000.pth",
     "interval_seconds": 0.5,
-    "yaw_front_threshold_deg": 30.0,
+    "yaw_front_threshold_deg": 40.0,
     "yaw_center_bias_deg": 0.0,
     "yaw_right_extra_threshold_deg": 12.0,
     "face_expand_ratio": 0.50,
-    "smoothing_frames": 2
+    "smoothing_frames": 2,
+    "attention_off_center_min_duration_s": 1.5
   },
   "fatigue": {
     "model_family": "mediapipe_face_landmarker",
@@ -138,13 +139,25 @@
   },
   "derived_label_rules": {
     "dangerous_driving_speed_threshold_kmh": 12.0,
-    "_dangerous_speed_note": "Sahneye gore ayarlanabilir esik (park alani ~8, sehir-ici ~12, otoyol ~25 km/h). dangerous_driving icin GEREKLI kosuldur ama TEK BASINA YETERLI DEGILDIR: ayrica weaving/dikkat-dagink/kabin/yorgunluk isaretlerinden en az biri gerekir.",
+    "_dangerous_speed_note": "Sahneye gore ayarlanabilir esik (park alani ~8, sehir-ici ~12, otoyol ~25 km/h). dangerous_driving icin GEREKLI kosuldur ama TEK BASINA YETERLI DEGILDIR: ayrica suregen weaving/motion isareti gerekir. Dikkat, kabin ve yorgunluk destek etiketleridir; dangerous tetiklemez.",
+    "dangerous_driving_min_duration_s": 0.3,
+    "_dangerous_duration_note": "dangerous_driving SUREGEN olmali: hiz-kapisi + weaving/motion kosulu bir track'te bu sure boyunca KESINTISIZ surmeden tehlikeli onaylanmaz. Esik 0.3s: tek-kare/iki-kare gurultuyu eler ama video_3'teki 3-4 hizli sag-sol kirma gibi kisa pervasiz manevrayi bastirmaz. Dikkat/kabin/yorgunluk sinyali (hiz>esik olsa bile) tehlikeli sayilmaz; dangerous yalniz motion tabanlidir.",
     "weaving": {
       "enabled": true,
       "min_reversals": 3,
       "amplitude_car_widths": 0.6,
       "smooth_window": 7,
-      "_note": "Pervasiz/savrukluk: arac hizi tehlikeli esigi (>=12 km/h) asarken yanal konum (bbox merkezi / bbox genisligi = arac-genisligi birimi) surekli yon degistirirse (>=min_reversals belirgin salinim, her biri >amplitude_car_widths) dangerous_driving tetiklenir. Hiz-kapisi dusuk-hiz park manevrasini eler (zigzag ama yavas => sayilmaz). Kafa-donuk ile OR'lanir."
+      "rapid_swerving": {
+        "enabled": true,
+        "window_ms": 1200,
+        "min_step_car_widths": 0.008,
+        "min_window_amplitude_car_widths": 0.30,
+        "min_flips": 2,
+        "hold_ms": 900,
+        "max_width_change_ratio": 0.20,
+        "_note": "Kisa suredeki hizli sag-sol kirma icin track bbox merkezinin arac-genisligi ile normalize edilmis yanal hareketi kullanilir. Mutlak piksel esigi yoktur; farkli cozunurluk/mesafe kosullarinda daha dayanirli olmasi icin min_step_car_widths ve min_window_amplitude_car_widths birlikte uygulanir."
+      },
+      "_note": "Pervasiz/savrukluk: arac hizi tehlikeli esigi (>=12 km/h) asarken yanal konum (bbox merkezi / bbox genisligi = arac-genisligi birimi) surekli yon degistirirse (>=min_reversals belirgin salinim, her biri >amplitude_car_widths) dangerous_driving tetiklenir. Hiz-kapisi dusuk-hiz park manevrasini eler (zigzag ama yavas => sayilmaz). Dikkat/kabin/yorgunluk ile OR'lanmaz."
     }
   },
   "phone_detector": {
@@ -197,7 +210,7 @@
   },
   "cabin_object_detector": {
     "model_path": "yolov8s-world.pt",
-    "score_threshold": 0.18,
+    "score_threshold": 0.30,
     "image_size": 768,
     "prompts": [
       "bottle",
@@ -206,14 +219,8 @@
       "bag",
       "backpack",
       "handbag",
-      "box",
-      "book",
-      "paper",
       "tissue box",
       "tablet",
-      "laptop",
-      "toy",
-      "child seat",
       "jacket",
       "umbrella"
     ],
@@ -229,9 +236,13 @@
     "disabled_labels": [
       "cabin:laptop",
       "cabin:child_seat",
-      "cabin:helmet"
+      "cabin:helmet",
+      "cabin:box",
+      "cabin:book",
+      "cabin:paper",
+      "cabin:toy"
     ],
-    "min_stable_frames": 1,
+    "min_stable_frames": 3,
     "exclusion_iou_threshold": 0.15,
     "max_box_area_ratio": 0.20,
     "max_box_width_ratio": 0.55,

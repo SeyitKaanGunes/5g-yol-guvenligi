@@ -44,6 +44,7 @@ from pipeline.runtime.components import (
 from pipeline.runtime.fatigue import FatigueFrameMetrics, build_fatigue_state, update_fatigue_metrics, GREEN, YELLOW, RED
 from pipeline.runtime.face_orientation import classify_face_orientation, median_orientation
 from pipeline.runtime.qod import QodScorer
+from pipeline.runtime.motion_weaving import MotionWeavingConfig, MotionWeavingResult, MotionWeavingState
 from pipeline.runtime.scene_geometry_v2 import (
     SceneCalibrationV2 as SceneCalibration,
     SceneGeometryBootstrapV2,
@@ -475,6 +476,7 @@ class OfflinePipeline:
         face_orientation_yaw_center_bias: float = 0.0,
         face_orientation_yaw_right_extra_threshold: float = 0.0,
         face_orientation_smoothing_frames: int = 2,
+        attention_min_duration_s: float = 0.7,
         fatigue_eye_closed_threshold: float = 0.55,
         fatigue_perclos_window_seconds: float = 5.0,
         fatigue_yellow_perclos_threshold: float = 0.30,
@@ -495,6 +497,7 @@ class OfflinePipeline:
         max_gate_dt_s: float = 5.0,
         max_valid_speed_kmh: float | None = None,
         dangerous_driving_speed_threshold_kmh: float = 12.0,
+        dangerous_min_duration_s: float = 0.7,
         weaving_config: dict[str, Any] | None = None,
         plate_metric_config: dict[str, Any] | None = None,
         enable_async_scene_calibration: bool = False,
@@ -624,6 +627,7 @@ class OfflinePipeline:
         self.face_orientation_yaw_center_bias = face_orientation_yaw_center_bias
         self.face_orientation_yaw_right_extra_threshold = face_orientation_yaw_right_extra_threshold
         self.face_orientation_smoothing_frames = max(1, int(face_orientation_smoothing_frames))
+        self.attention_sustain_ms = float(attention_min_duration_s) * 1000.0
         self.fatigue_eye_closed_threshold = fatigue_eye_closed_threshold
         self.fatigue_perclos_window_seconds = fatigue_perclos_window_seconds
         self.fatigue_yellow_perclos_threshold = fatigue_yellow_perclos_threshold
@@ -644,17 +648,11 @@ class OfflinePipeline:
         self.max_gate_dt_s = float(max_gate_dt_s)
         self.max_valid_speed_kmh = None if max_valid_speed_kmh is None else float(max_valid_speed_kmh)
         self.dangerous_driving_speed_threshold_kmh = float(dangerous_driving_speed_threshold_kmh)
-        # Reckless WEAVING: at dangerous speed (>= threshold above), a vehicle whose
-        # lateral position (bbox-center / bbox-width = car-width units, so it is
-        # perspective-invariant) keeps reversing direction with large amplitude is
-        # swerving. The speed gate excludes low-speed parking zig-zag. Per-track
-        # lateral history of car-width-normalized centers accumulates over the clip.
-        weaving_settings = dict(weaving_config or {})
-        self.weaving_enabled = bool(weaving_settings.get("enabled", True))
-        self.weaving_min_reversals = max(1, int(weaving_settings.get("min_reversals", 3)))
-        self.weaving_amplitude_car_widths = float(weaving_settings.get("amplitude_car_widths", 0.6))
-        self.weaving_smooth_window = max(3, int(weaving_settings.get("smooth_window", 7)))
-        self._weaving_history: dict[str, deque[float]] = {}
+        # dangerous_driving must be SUSTAINED, not momentary: the qualifying
+        # condition (speed gate + weaving) has to hold continuously for this
+        # long before it is confirmed.
+        self.dangerous_sustain_ms = float(dangerous_min_duration_s) * 1000.0
+        self.motion_weaving_state = MotionWeavingState(MotionWeavingConfig.from_runtime_config(weaving_config))
         # Per-track recent vehicle bbox widths, used to detect frame-exit clipping
         # (an abrupt width collapse) so the trajectory is not corrupted by the
         # truncated bbox as a vehicle leaves the frame.
@@ -724,6 +722,10 @@ class OfflinePipeline:
         # an object-distraction video is not also reported as dangerous on the
         # frames where the object briefly drops out.
         self._object_behavior_tracks: set[str] = set()
+        # First timestamp (ms) at which the dangerous_driving condition started
+        # holding continuously for a track; used for the sustain gate above.
+        self._dangerous_since: dict[str, float] = {}
+        self._attention_since: dict[str, float] = {}
         self.cabin_label_streaks: dict[tuple[str, str], int] = {}
         self.face_orientation_history: dict[str, deque] = {}
         self.face_orientation_cache: dict[str, tuple[str, FaceOrientationResult]] = {}
@@ -1320,6 +1322,7 @@ class OfflinePipeline:
             phone_history.clear()
         self.face_orientation_cache.pop(track_id, None)
         self.face_orientation_history.pop(track_id, None)
+        self._attention_since.pop(track_id, None)
         self.fatigue_cache.pop(track_id, None)
         self.fatigue_state.pop(track_id, None)
 
@@ -1329,7 +1332,8 @@ class OfflinePipeline:
         if phone_pose_history is not None:
             phone_pose_history.clear()
         self._object_behavior_tracks.discard(track_id)
-        self._weaving_history.pop(track_id, None)
+        self._dangerous_since.pop(track_id, None)
+        self.motion_weaving_state.clear(track_id)
         self._kin_width_history.pop(track_id, None)
         smoking_history = self.smoking_history.get(track_id)
         if smoking_history is not None:
@@ -2252,18 +2256,20 @@ class OfflinePipeline:
         qod_reason: str,
         driver_anchor_tags: list[str],
         face_orientation_label: str | None,
+        attention_off_center: bool,
         fatigue_metrics: FatigueFrameMetrics | None,
         kinematic_metrics: KinematicMetrics | None,
         direct_phone: bool,
         direct_cigarette: bool,
         inactive_present: bool,
+        weaving_result: MotionWeavingResult | None = None,
     ) -> list[str]:
         tags = [f"behavior:{behavior_label}"]
         tags.extend(driver_anchor_tags)
         if face_orientation_label is not None:
             tags.append(f"face_dir:{face_orientation_label}")
-            if face_orientation_label in {"sol", "sag"}:
-                tags.append("driver_attention_off_center")
+        if attention_off_center and behavior_label != "phone_call" and not direct_phone:
+            tags.append("driver_attention_off_center")
         if fatigue_metrics is not None and fatigue_metrics.face_present:
             tags.append(f"fatigue:{fatigue_metrics.severity}")
             if fatigue_metrics.severity in {YELLOW, RED}:
@@ -2279,6 +2285,18 @@ class OfflinePipeline:
                 tags.append("speed:warming_up")
             elif kinematic_metrics.speed_status:
                 tags.append(f"speed:{kinematic_metrics.speed_status}")
+        weaving_active = weaving_result is not None and weaving_result.active
+        weaving_speed_risk = (
+            weaving_active
+            and kinematic_metrics is not None
+            and kinematic_metrics.speed_valid
+            and kinematic_metrics.speed_kmh is not None
+            and float(kinematic_metrics.speed_kmh) >= self.dangerous_driving_speed_threshold_kmh
+        )
+        if weaving_speed_risk:
+            tags.append("trajectory:weaving")
+            for signal in weaving_result.signals:
+                tags.append(f"trajectory:weaving:{signal}")
         if direct_phone:
             tags.append("direct_cell_phone")
         if direct_cigarette:
@@ -2293,66 +2311,37 @@ class OfflinePipeline:
                 deduped.append(tag)
         return deduped
 
-    def _update_weaving(self, track_id: str, vehicle_bbox: BoundingBox | None, frame_width: int | None = None) -> bool:
-        """Track lateral weaving and report whether the swerve threshold is met.
-
-        Lateral position is the bbox center normalized by bbox width (car-width
-        units). To make it depth-invariant the center is taken relative to the
-        principal point (~frame center): for a pinhole camera (cx - W/2)/w = X/W
-        (the real lateral offset in car-widths), independent of range. Without this
-        centering, raw cx/w carries a distance-dependent term that drifts as the
-        vehicle approaches and can manufacture spurious reversals; centering keeps
-        weaving driven by genuine lateral swerving. Falls back to raw cx/w when the
-        frame width is unknown. The normalized history accumulates per track; a
-        confirmed reversal is a smoothed lateral direction change whose swing
-        exceeds the amplitude gate. Returns True once at least
-        `weaving_min_reversals` such swings exist.
-        """
-        if not self.weaving_enabled or vehicle_bbox is None:
+    def _update_attention_off_center(self, track_id: str, face_orientation_label: str | None, timestamp_ms: int) -> bool:
+        if face_orientation_label not in {"sol", "sag"}:
+            self._attention_since.pop(track_id, None)
             return False
-        width = max(1.0, float(vehicle_bbox.x_max - vehicle_bbox.x_min))
-        center_x = (vehicle_bbox.x_min + vehicle_bbox.x_max) / 2.0
-        if frame_width:
-            center_x -= float(frame_width) / 2.0
-        history = self._weaving_history.setdefault(track_id, deque(maxlen=256))
-        history.append(center_x / width)
-        if len(history) < self.weaving_smooth_window:
-            return False
-        return self._weaving_reversals(list(history)) >= self.weaving_min_reversals
+        started = self._attention_since.setdefault(track_id, float(timestamp_ms))
+        return (float(timestamp_ms) - started) >= self.attention_sustain_ms
 
-    def _weaving_reversals(self, lateral: list[float]) -> int:
-        series = np.asarray(lateral, dtype=float)
-        window = self.weaving_smooth_window
-        if len(series) >= window:
-            series = np.convolve(series, np.ones(window) / window, mode="same")
-        reversals = 0
-        last_extremum = float(series[0])
-        direction = 0
-        for index in range(1, len(series)):
-            delta = series[index] - series[index - 1]
-            new_direction = 1 if delta > 0 else (-1 if delta < 0 else direction)
-            if new_direction != 0 and new_direction != direction:
-                if abs(series[index - 1] - last_extremum) > self.weaving_amplitude_car_widths:
-                    reversals += 1
-                    last_extremum = float(series[index - 1])
-                direction = new_direction
-        return reversals
+    def _apply_dangerous_sustain_gate(self, track_id: str, labels: list[str], timestamp_ms: int) -> list[str]:
+        if "dangerous_driving" not in labels:
+            self._dangerous_since.pop(track_id, None)
+            return labels
+        started = self._dangerous_since.setdefault(track_id, float(timestamp_ms))
+        if (float(timestamp_ms) - started) >= self.dangerous_sustain_ms:
+            return labels
+        return [label for label in labels if label != "dangerous_driving"]
 
     def _build_derived_labels(
         self,
         *,
         behavior_label: str,
         face_orientation_label: str | None,
+        attention_off_center: bool = False,
         fatigue_metrics: FatigueFrameMetrics | None,
         kinematic_metrics: KinematicMetrics | None,
         supporting_objects: list[ObjectDetectionResult],
         also_smoking: bool = False,
-        weaving: bool = False,
+        weaving_result: MotionWeavingResult | None = None,
     ) -> list[str]:
         labels: list[str] = []
         cabin_labels = sorted({obj.label for obj in supporting_objects if obj.label.startswith("cabin:")})
         cabin_distraction_present = bool(cabin_labels)
-        attention_off_center = face_orientation_label in {"sol", "sag"}
         fatigue_risk = fatigue_metrics is not None and fatigue_metrics.severity in {YELLOW, RED}
         speed_risk = (
             kinematic_metrics is not None
@@ -2374,21 +2363,15 @@ class OfflinePipeline:
         if cabin_distraction_present:
             labels.append("cabin_distraction_present")
             labels.extend(cabin_labels)
-        if attention_off_center:
+        if attention_off_center and behavior_label != "phone_call":
             labels.append("driver_attention_off_center")
         if fatigue_risk:
             labels.append("driver_eye_fatigue_risk")
-        # dangerous_driving is the RESIDUAL reckless category: high speed with a
-        # distraction cue but NO phone/cigarette object. When a phone or
-        # cigarette is the active behavior, that is the primary violation and
-        # takes precedence (matches the labelling taxonomy used for the test
-        # set), so dangerous_driving is suppressed there.
-        # dangerous_driving fires at speed when there is a recklessness cue:
-        # lateral weaving (swerving), a cabin distraction, head turned away, or
-        # fatigue. Weaving is the primary reckless-maneuver signal here.
-        if speed_risk and not direct_behavior_distraction and (
-            weaving or cabin_distraction_present or attention_off_center or fatigue_risk
-        ):
+        # dangerous_driving is the residual reckless-motion category. Cabin
+        # objects, face direction and fatigue remain support labels, but they do
+        # not promote a clip to dangerous_driving without a weaving/motion cue.
+        weaving_active = weaving_result is not None and weaving_result.active
+        if speed_risk and not direct_behavior_distraction and weaving_active:
             labels.append("dangerous_driving")
         if kinematic_metrics is not None and kinematic_metrics.speed_valid and kinematic_metrics.speed_kmh is not None:
             labels.append(f"speed_kmh:{kinematic_metrics.speed_kmh:.1f}")
@@ -2804,6 +2787,11 @@ class OfflinePipeline:
         cabin_cache_ttl_ms = int(round(self.cabin_cache_ttl_seconds * 1000.0))
         self.phone_history = {}
         self.smoking_history = {}
+        self._object_behavior_tracks = set()
+        self._dangerous_since = {}
+        self._attention_since = {}
+        self.motion_weaving_state.reset()
+        self._kin_width_history = {}
         self.cabin_label_streaks = {}
         self.face_orientation_history = {}
         self.face_orientation_cache = {}
@@ -3324,16 +3312,10 @@ class OfflinePipeline:
                             smoking_conf=max((box.confidence for box in smoking_boxes_post), default=0.0),
                         )
 
-                explanation_tags = self._build_explanation_tags(
-                    behavior_post.label,
-                    decision.reason if decision.triggered else "none",
-                    list(analysis["driver_anchor_tags"]),
+                attention_off_center = self._update_attention_off_center(
+                    track.track_id,
                     face_orientation_label,
-                    fatigue_metrics,
-                    kinematic_metrics,
-                    any(box.confidence >= self.phone_confidence_threshold for box in phone_boxes_post),
-                    any(box.label == "cigarette" for box in smoking_boxes_post),
-                    bool(selection.inactive_tracks),
+                    frame_timestamp_ms,
                 )
                 # Secondary smoking (surfaced ALONGSIDE a different primary
                 # behavior such as phone_call) is taken ONLY from the high-
@@ -3345,15 +3327,35 @@ class OfflinePipeline:
                 # the PRIMARY smoking label when smoking stands alone.
                 also_smoking = bool(analysis["strong_smoking_pose"])
                 weaving_bbox = source_vehicle_bbox if source_vehicle_bbox is not None else track.bbox
-                weaving = self._update_weaving(track.track_id, weaving_bbox, frame_width=source_frame.shape[1])
+                weaving_result = self.motion_weaving_state.update(
+                    track_id=track.track_id,
+                    timestamp_ms=frame_timestamp_ms,
+                    vehicle_bbox=weaving_bbox,
+                    frame_width=source_frame.shape[1],
+                    kinematic_metrics=kinematic_metrics,
+                )
+                explanation_tags = self._build_explanation_tags(
+                    behavior_post.label,
+                    decision.reason if decision.triggered else "none",
+                    list(analysis["driver_anchor_tags"]),
+                    face_orientation_label,
+                    attention_off_center,
+                    fatigue_metrics,
+                    kinematic_metrics,
+                    any(box.confidence >= self.phone_confidence_threshold for box in phone_boxes_post),
+                    any(box.label == "cigarette" for box in smoking_boxes_post),
+                    bool(selection.inactive_tracks),
+                    weaving_result=weaving_result,
+                )
                 derived_labels = self._build_derived_labels(
                     behavior_label=behavior_post.label,
                     face_orientation_label=face_orientation_label,
+                    attention_off_center=attention_off_center,
                     fatigue_metrics=fatigue_metrics,
                     kinematic_metrics=kinematic_metrics,
                     supporting_objects=list(phone_boxes_post) + list(smoking_boxes_post) + list(cabin_boxes_post),
                     also_smoking=also_smoking,
-                    weaving=weaving,
+                    weaving_result=weaving_result,
                 )
                 # Latch the track once a phone/cigarette behavior is confirmed,
                 # then keep dangerous_driving suppressed for it: an object-
@@ -3363,6 +3365,11 @@ class OfflinePipeline:
                     self._object_behavior_tracks.add(track.track_id)
                 if track.track_id in self._object_behavior_tracks and "dangerous_driving" in derived_labels:
                     derived_labels = [label for label in derived_labels if label != "dangerous_driving"]
+                derived_labels = self._apply_dangerous_sustain_gate(
+                    track.track_id,
+                    derived_labels,
+                    frame_timestamp_ms,
+                )
                 event = EventRecord(
                     event_id=str(uuid.uuid4()),
                     video_or_stream_id=input_path.name,
@@ -3650,6 +3657,7 @@ def run_offline_pipeline(
         face_orientation_yaw_center_bias=float(face_orientation_config.get("yaw_center_bias_deg", 0.0)),
         face_orientation_yaw_right_extra_threshold=float(face_orientation_config.get("yaw_right_extra_threshold_deg", 0.0)),
         face_orientation_smoothing_frames=int(face_orientation_config.get("smoothing_frames", 1)),
+        attention_min_duration_s=float(face_orientation_config.get("attention_off_center_min_duration_s", 0.7)),
         fatigue_eye_closed_threshold=float(fatigue_config["eye_closed_threshold"]),
         fatigue_perclos_window_seconds=float(fatigue_config["perclos_window_seconds"]),
         fatigue_yellow_perclos_threshold=float(fatigue_config["yellow_perclos_threshold"]),
@@ -3672,6 +3680,9 @@ def run_offline_pipeline(
         ),
         dangerous_driving_speed_threshold_kmh=float(
             config.get("derived_label_rules", {}).get("dangerous_driving_speed_threshold_kmh", 12.0)
+        ),
+        dangerous_min_duration_s=float(
+            config.get("derived_label_rules", {}).get("dangerous_driving_min_duration_s", 0.7)
         ),
         weaving_config=config.get("derived_label_rules", {}).get("weaving"),
         plate_metric_config=kinematics_config.get("plate_metric"),
