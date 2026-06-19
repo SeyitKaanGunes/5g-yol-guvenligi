@@ -40,6 +40,7 @@
     "model_id": "Jordo23/vehicle-classifier",
     "body_type_labels_path": "configs/vehicle_body_type_labels.csv",
     "min_confidence": 0.05,
+    "coarse_truck_fallback_max_confidence": 0.45,
     "run_interval_frames": 8,
     "classify_vehicle_labels": ["car", "truck"],
     "_note": "Car/truck crop'lari icin MIT lisansli Jordo23 modelinden body-style tahmini yapar: sedan, suv, hatchback, pickup, van, coupe vb. Raw marka/model label'i event'e yazilmaz; sadece temiz tur alanlari saklanir."

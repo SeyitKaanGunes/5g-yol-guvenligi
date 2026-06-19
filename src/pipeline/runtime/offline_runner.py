@@ -316,6 +316,9 @@ def _build_runtime_model_bundle(config: dict[str, Any], project_root: Path, sign
             },
             min_confidence=float(vehicle_type_config.get("min_confidence", 0.05)),
             body_type_labels_path=resolved_body_type_labels_path,
+            coarse_truck_fallback_max_confidence=float(
+                vehicle_type_config.get("coarse_truck_fallback_max_confidence", 0.0)
+            ),
         ),
         plate_detector=PlateDetectorModel(
             model_path=plate_model_path,

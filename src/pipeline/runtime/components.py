@@ -317,11 +317,13 @@ class VehicleBodyTypeClassifier:
         classify_vehicle_labels: set[str] | None = None,
         min_confidence: float = 0.05,
         body_type_labels_path: str | Path | None = None,
+        coarse_truck_fallback_max_confidence: float = 0.0,
     ) -> None:
         self.enabled = enabled
         self.model_id = model_id
         self.classify_vehicle_labels = classify_vehicle_labels or {"car", "truck"}
         self.min_confidence = float(min_confidence)
+        self.coarse_truck_fallback_max_confidence = float(coarse_truck_fallback_max_confidence)
         self.model = None
         self.processor = None
         self.backend: str | None = None
@@ -401,6 +403,13 @@ class VehicleBodyTypeClassifier:
         if body_type is not None:
             return body_type
         return self._body_type_from_label(self._label_for_index(class_index))
+
+    def _should_use_coarse_truck_fallback(self, coarse_label: str | None, confidence_value: float) -> bool:
+        return (
+            coarse_label == "truck"
+            and self.coarse_truck_fallback_max_confidence > 0.0
+            and confidence_value < self.coarse_truck_fallback_max_confidence
+        )
 
     def _body_type_scores(self, scores) -> dict[str, float]:  # noqa: ANN001
         body_type_scores: dict[str, float] = {}
@@ -521,6 +530,8 @@ class VehicleBodyTypeClassifier:
         if not body_type_scores:
             return self.fallback(coarse, coarse_confidence)
         vehicle_type, confidence_value = max(body_type_scores.items(), key=lambda item: item[1])
+        if self._should_use_coarse_truck_fallback(coarse, confidence_value):
+            return self.fallback(coarse, coarse_confidence)
         if confidence_value < self.min_confidence:
             return self.fallback(coarse, coarse_confidence)
         return VehicleBodyTypeResult(

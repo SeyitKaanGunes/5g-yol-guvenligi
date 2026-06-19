@@ -893,6 +893,18 @@ def test_vehicle_body_type_scores_use_class_id_label_table(tmp_path: Path) -> No
     assert round(body_scores["motorcycle"], 2) == 0.05
 
 
+def test_vehicle_body_type_uses_coarse_truck_fallback_for_low_confidence() -> None:
+    classifier = VehicleBodyTypeClassifier(
+        "unused",
+        enabled=False,
+        coarse_truck_fallback_max_confidence=0.45,
+    )
+
+    assert classifier._should_use_coarse_truck_fallback("truck", 0.30)
+    assert not classifier._should_use_coarse_truck_fallback("truck", 0.60)
+    assert not classifier._should_use_coarse_truck_fallback("car", 0.30)
+
+
 def test_seatbelt_torso_roi_keeps_shoulder_and_lower_torso_context() -> None:
     pipeline = _build_pipeline(
         seatbelt_classifier=FakeSeatbeltClassifier(),
