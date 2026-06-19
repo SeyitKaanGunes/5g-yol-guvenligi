@@ -15,6 +15,8 @@ from pipeline.runtime.components import (
     OCRResult,
     PosePerson,
     SeatbeltClassificationResult,
+    VehicleBodyTypeClassifier,
+    VehicleBodyTypeResult,
 )
 from pipeline.runtime.motion_weaving import MotionWeavingResult
 import pipeline.runtime.offline_runner as offline_runner
@@ -447,6 +449,29 @@ class FakeSeatbeltClassifier:
         )
 
 
+class FakeVehicleTypeClassifier:
+    def __init__(self, vehicle_type: str = "sedan", display_label: str = "Sedan") -> None:
+        self.vehicle_type = vehicle_type
+        self.display_label = display_label
+        self.calls = 0
+
+    def predict_vehicle(self, _frame, vehicle_bbox, *, coarse_label, coarse_confidence=None):  # noqa: ANN001
+        self.calls += 1
+        if vehicle_bbox is None:
+            return VehicleBodyTypeResult(
+                vehicle_type=coarse_label,
+                confidence=coarse_confidence,
+                display_label=str(coarse_label).title() if coarse_label else None,
+                model_name="yolo-coco",
+            )
+        return VehicleBodyTypeResult(
+            vehicle_type=self.vehicle_type,
+            confidence=0.91,
+            display_label=self.display_label,
+            model_name="test-body-style",
+        )
+
+
 class FakeHelmetDetector:
     def __init__(self, labels: list[str] | None = None, confidence: float = 0.88) -> None:
         self.labels = labels or ["helmet:absent"]
@@ -760,20 +785,85 @@ def test_offline_pipeline_uses_direct_phone_evidence_to_override_classifier(tmp_
     assert any("phone_call" in record.derived_labels for record in evidence)
 
 
-def test_seatbelt_torso_roi_starts_below_driver_face() -> None:
+def test_offline_pipeline_emits_vehicle_body_type(tmp_path: Path) -> None:
+    video_path = tmp_path / "video_vehicle_type.mp4"
+    _write_video(video_path)
+    classifier = FakeVehicleTypeClassifier("sedan", "Sedan")
+    pipeline = _build_pipeline(
+        vehicle_type_classifier=classifier,
+        vehicle_type_run_interval_frames=1,
+        smoking_detector=FakeSmokingDetector("none"),
+        phone_detector=FakePhoneDetector("none"),
+    )
+    events, _evidence = pipeline.process_video(video_path)
+    assert events
+    assert classifier.calls > 0
+    assert any(event.vehicle_type == "sedan" for event in events)
+    assert any(event.vehicle_type_label == "Sedan" for event in events)
+    assert any(event.vehicle_type_model == "test-body-style" for event in events)
+
+
+def test_vehicle_body_type_parser_sanitizes_model_label() -> None:
+    assert VehicleBodyTypeClassifier._body_type_from_label("Ford Edge SUV 2012") == "suv"
+    assert VehicleBodyTypeClassifier._body_type_from_label("Volkswagen Golf Hatchback 2012") == "hatchback"
+    assert VehicleBodyTypeClassifier._body_type_from_label("Ford F-150 Regular Cab 2012") == "pickup"
+    assert VehicleBodyTypeClassifier._body_type_from_label("Chevrolet Sonic Sedan 2012") == "sedan"
+
+
+def test_vehicle_body_type_scores_aggregate_style_labels() -> None:
+    class FakeScores:
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def tolist(self):
+            return [0.40, 0.20, 0.15, 0.10]
+
+    classifier = VehicleBodyTypeClassifier("unused", enabled=False)
+    classifier.model = type(
+        "Model",
+        (),
+        {
+            "config": type(
+                "Config",
+                (),
+                {
+                    "id2label": {
+                        0: "Buick Regal GS 2012",
+                        1: "Ford Edge SUV 2012",
+                        2: "Honda Accord Sedan 2012",
+                        3: "Tesla Model S Sedan 2012",
+                    },
+                },
+            )(),
+        },
+    )()
+
+    body_scores = classifier._body_type_scores(FakeScores())
+
+    assert round(body_scores["sedan"], 2) == 0.25
+    assert round(body_scores["suv"], 2) == 0.20
+    assert max(body_scores.items(), key=lambda item: item[1])[0] == "sedan"
+
+
+def test_seatbelt_torso_roi_keeps_shoulder_and_lower_torso_context() -> None:
     pipeline = _build_pipeline(
         seatbelt_classifier=FakeSeatbeltClassifier(),
         seatbelt_roi_expand_ratio=0.0,
+        seatbelt_torso_top_ratio=0.0,
+        seatbelt_torso_bottom_ratio=2.5,
     )
     driver_roi = BoundingBox(x_min=180, y_min=90, x_max=300, y_max=240)
     face_bbox = BoundingBox(x_min=215, y_min=100, x_max=255, y_max=142)
-    vehicle_bbox = BoundingBox(x_min=120, y_min=70, x_max=340, y_max=280)
-    roi = pipeline._seatbelt_torso_roi(driver_roi, face_bbox, vehicle_bbox, (360, 640, 3))
+    vehicle_bbox = BoundingBox(x_min=120, y_min=70, x_max=340, y_max=500)
+    roi = pipeline._seatbelt_torso_roi(driver_roi, face_bbox, vehicle_bbox, (520, 640, 3))
     assert roi is not None
     assert roi.x_min == driver_roi.x_min
     assert roi.x_max == driver_roi.x_max
-    assert roi.y_min >= face_bbox.y_max - 4
-    assert roi.y_max <= driver_roi.y_max
+    assert roi.y_min == driver_roi.y_min
+    assert roi.y_max == driver_roi.y_min + int(round((driver_roi.y_max - driver_roi.y_min) * 2.5))
 
 
 def test_seatbelt_smoothing_requires_multiple_hits() -> None:
@@ -796,6 +886,41 @@ def test_seatbelt_smoothing_requires_multiple_hits() -> None:
     assert second_label == "seatbelt:absent"
     assert second_boxes[0].label == "seatbelt:absent"
     assert second_records[0].label == "seatbelt:absent"
+
+
+def test_seatbelt_present_confirmation_overrides_absent() -> None:
+    pipeline = _build_pipeline(
+        seatbelt_classifier=FakeSeatbeltClassifier(),
+        seatbelt_required_hits=2,
+        seatbelt_window_frames=4,
+    )
+    bbox = BoundingBox(x_min=10, y_min=20, x_max=80, y_max=120)
+    absent = SeatbeltClassificationResult(
+        label="seatbelt:absent",
+        confidence=0.84,
+        bbox=bbox,
+        scores={"no_seatbelt": 0.84},
+    )
+    present = SeatbeltClassificationResult(
+        label="seatbelt:present",
+        confidence=0.90,
+        bbox=bbox,
+        scores={"seatbelt": 0.90},
+    )
+    pipeline._update_seatbelt_evidence("1", absent)
+    label, _boxes, _records, _conf = pipeline._update_seatbelt_evidence("1", absent)
+    assert label == "seatbelt:absent"
+
+    label, boxes, records, conf = pipeline._update_seatbelt_evidence("1", present)
+    assert label == "seatbelt:present"
+    assert boxes[0].label == "seatbelt:present"
+    assert records[0].label == "seatbelt:present"
+
+    label, boxes, records, conf = pipeline._update_seatbelt_evidence("1", absent)
+    assert label == "seatbelt:present"
+    assert boxes == []
+    assert records == []
+    assert conf == 0.0
 
 
 def test_offline_pipeline_emits_seatbelt_supporting_signal(tmp_path: Path) -> None:
@@ -884,6 +1009,38 @@ def test_offline_pipeline_requires_repeated_smoking_hits(tmp_path: Path) -> None
     assert events
     assert all(event.behavior_label != "smoking" for event in events)
     assert all("smoking" not in record.derived_labels for record in evidence)
+
+
+def test_phone_and_smoking_confirmations_persist_after_missed_frame() -> None:
+    pipeline = _build_pipeline(
+        phone_required_hits=2,
+        phone_window_frames=3,
+        smoking_required_hits=2,
+        smoking_window_frames=3,
+    )
+    bbox = BoundingBox(x_min=10, y_min=20, x_max=80, y_max=120)
+    phone_box = ObjectDetectionResult(label="cell phone", confidence=0.90, bbox=bbox)
+    smoke_box = ObjectDetectionResult(label="cigarette", confidence=0.90, bbox=bbox)
+
+    phone_hit, _records, _conf = pipeline._update_phone_evidence("1", [phone_box])
+    assert phone_hit is False
+    phone_hit, _records, _conf = pipeline._update_phone_evidence("1", [phone_box])
+    assert phone_hit is True
+    phone_hit, records, conf = pipeline._update_phone_evidence("1", [])
+    assert phone_hit is True
+    assert records == []
+    assert conf == 0.0
+
+    smoking_hit, records, _conf = pipeline._update_smoking_evidence("1", [smoke_box])
+    assert smoking_hit is False
+    assert records == []
+    smoking_hit, records, _conf = pipeline._update_smoking_evidence("1", [smoke_box])
+    assert smoking_hit is True
+    assert records[0].label == "cigarette"
+    smoking_hit, records, conf = pipeline._update_smoking_evidence("1", [])
+    assert smoking_hit is True
+    assert records == []
+    assert conf == 0.0
 
 
 def test_smoking_roi_holds_briefly_when_face_is_missing() -> None:
@@ -1298,7 +1455,7 @@ def test_offline_pipeline_stays_normal_without_cigarette(tmp_path: Path) -> None
     assert all(event.behavior_label != "smoking" for event in events)
 
 
-def test_offline_pipeline_drops_driver_anchor_without_fresh_face(tmp_path: Path) -> None:
+def test_offline_pipeline_keeps_confirmed_phone_after_driver_anchor_drop(tmp_path: Path) -> None:
     video_path = tmp_path / "video_anchor_drop.mp4"
     _write_video(video_path)
     pipeline = _build_pipeline(
@@ -1310,7 +1467,11 @@ def test_offline_pipeline_drops_driver_anchor_without_fresh_face(tmp_path: Path)
     assert events
     assert evidence[0].driver_roi_bbox is not None
     assert any(record.driver_roi_bbox is None for record in evidence[1:])
-    assert any(event.behavior_label == "normal" for event, record in zip(events[1:], evidence[1:], strict=False) if record.driver_roi_bbox is None)
+    assert all(
+        event.behavior_label == "phone_call"
+        for event, record in zip(events[1:], evidence[1:], strict=False)
+        if record.driver_roi_bbox is None
+    )
 
 
 def test_offline_pipeline_selects_rightmost_face_as_driver() -> None:

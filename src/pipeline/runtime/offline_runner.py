@@ -8,7 +8,7 @@ import statistics
 import threading
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +42,8 @@ from pipeline.runtime.components import (
     SeatbeltClassificationResult,
     SeatbeltClassifierModel,
     SixDRepNetFaceOrientationModel,
+    VehicleBodyTypeClassifier,
+    VehicleBodyTypeResult,
     YoloWorldCabinObjectModel,
 )
 from pipeline.runtime.fatigue import FatigueFrameMetrics, build_fatigue_state, update_fatigue_metrics, GREEN, YELLOW, RED
@@ -132,6 +134,7 @@ class RuntimeModelBundle:
     config_signature: str
     qod_scorer: QodScorer
     vehicle_detector: Any
+    vehicle_type_classifier: Any
     plate_detector: Any
     face_anchor_model: Any
     phone_detector: Any
@@ -266,6 +269,7 @@ def _empty_scene_calibration(reason: str = "calibration_warming_up") -> SceneCal
 
 def _build_runtime_model_bundle(config: dict[str, Any], project_root: Path, signature: str) -> RuntimeModelBundle:
     vehicle_config = config["vehicle_detector"]
+    vehicle_type_config = config.get("vehicle_type_classifier") or {}
     plate_config = config["plate_detector"]
     driver_anchor_config = config["driver_anchor"]
     face_orientation_config = config["face_orientation"]
@@ -298,6 +302,15 @@ def _build_runtime_model_bundle(config: dict[str, Any], project_root: Path, sign
             score_threshold=float(vehicle_config["score_threshold"]),
             class_names=list(vehicle_config["class_names"]),
             image_size=int(vehicle_config["image_size"]),
+        ),
+        vehicle_type_classifier=VehicleBodyTypeClassifier(
+            model_id=str(vehicle_type_config.get("model_id", "rodrigoruiz/image-classifier-car-models-3")),
+            enabled=bool(vehicle_type_config.get("enabled", False)),
+            classify_vehicle_labels={
+                str(name).strip().lower()
+                for name in vehicle_type_config.get("classify_vehicle_labels", ["car", "truck"])
+            },
+            min_confidence=float(vehicle_type_config.get("min_confidence", 0.05)),
         ),
         plate_detector=PlateDetectorModel(
             model_path=plate_model_path,
@@ -340,12 +353,16 @@ def _build_runtime_model_bundle(config: dict[str, Any], project_root: Path, sign
                 else None
             ),
         ),
-        fatigue_model=MediaPipeFaceFatigueModel(
-            model_path=fatigue_model_path,
-            face_expand_ratio=float(fatigue_config["face_expand_ratio"]),
-            min_face_detection_confidence=float(fatigue_config["min_face_detection_confidence"]),
-            min_face_presence_confidence=float(fatigue_config["min_face_presence_confidence"]),
-            min_tracking_confidence=float(fatigue_config["min_tracking_confidence"]),
+        fatigue_model=(
+            None
+            if os.environ.get("DISABLE_MEDIAPIPE_FATIGUE") == "1"
+            else MediaPipeFaceFatigueModel(
+                model_path=fatigue_model_path,
+                face_expand_ratio=float(fatigue_config["face_expand_ratio"]),
+                min_face_detection_confidence=float(fatigue_config["min_face_detection_confidence"]),
+                min_face_presence_confidence=float(fatigue_config["min_face_presence_confidence"]),
+                min_tracking_confidence=float(fatigue_config["min_tracking_confidence"]),
+            )
         ),
         ocr_model=PaddleOCROnnxModel(
             allowlist=str(ocr_config["allowlist"]),
@@ -457,6 +474,8 @@ class OfflinePipeline:
         ocr_model,  # noqa: ANN001
         qod_scorer: QodScorer,
         model_version: str,
+        vehicle_type_classifier=None,  # noqa: ANN001
+        vehicle_type_run_interval_frames: int = 8,
         seatbelt_classifier=None,  # noqa: ANN001
         helmet_detector=None,  # noqa: ANN001
         face_orientation_model=None,  # noqa: ANN001
@@ -521,6 +540,8 @@ class OfflinePipeline:
         seatbelt_window_frames: int = 4,
         seatbelt_run_interval_frames: int = 4,
         seatbelt_roi_expand_ratio: float = 0.08,
+        seatbelt_roi_expand_x_ratio: float | None = None,
+        seatbelt_roi_expand_y_ratio: float | None = None,
         seatbelt_torso_top_ratio: float = 0.18,
         seatbelt_torso_bottom_ratio: float = 0.92,
         seatbelt_vehicle_class_names: set[str] | None = None,
@@ -591,6 +612,7 @@ class OfflinePipeline:
         face_primary_min_confidence: float = 0.35,
     ) -> None:
         self.vehicle_detector = vehicle_detector
+        self.vehicle_type_classifier = vehicle_type_classifier
         self.plate_detector = plate_detector
         self.face_anchor_model = face_anchor_model
         self.phone_detector = phone_detector
@@ -631,6 +653,7 @@ class OfflinePipeline:
         self.ocr_model = ocr_model
         self.qod_scorer = qod_scorer
         self.model_version = model_version
+        self.vehicle_type_run_interval_frames = max(1, int(vehicle_type_run_interval_frames))
         self.sample_every_n_frames = sample_every_n_frames
         self.max_analyzed_tracks_per_frame = max_analyzed_tracks_per_frame
         self.ocr_stride = ocr_stride
@@ -688,10 +711,23 @@ class OfflinePipeline:
         self.seatbelt_required_hits = max(1, int(seatbelt_required_hits))
         self.seatbelt_window_frames = max(1, int(seatbelt_window_frames))
         self.seatbelt_run_interval_frames = max(1, int(seatbelt_run_interval_frames))
-        self.seatbelt_roi_expand_ratio = max(0.0, float(seatbelt_roi_expand_ratio))
+        seatbelt_expand_ratio = max(0.0, float(seatbelt_roi_expand_ratio))
+        self.seatbelt_roi_expand_ratio = seatbelt_expand_ratio
+        self.seatbelt_roi_expand_x_ratio = max(
+            0.0,
+            seatbelt_expand_ratio
+            if seatbelt_roi_expand_x_ratio is None
+            else float(seatbelt_roi_expand_x_ratio),
+        )
+        self.seatbelt_roi_expand_y_ratio = max(
+            0.0,
+            seatbelt_expand_ratio
+            if seatbelt_roi_expand_y_ratio is None
+            else float(seatbelt_roi_expand_y_ratio),
+        )
         self.seatbelt_torso_top_ratio = min(0.95, max(0.0, float(seatbelt_torso_top_ratio)))
         self.seatbelt_torso_bottom_ratio = min(
-            1.0,
+            3.0,
             max(self.seatbelt_torso_top_ratio + 0.01, float(seatbelt_torso_bottom_ratio)),
         )
         self.seatbelt_vehicle_class_names = {
@@ -821,14 +857,21 @@ class OfflinePipeline:
         self.face_primary_min_confidence = face_primary_min_confidence
         self.phone_history: dict[str, deque[bool]] = {}
         self.phone_pose_history: dict[str, deque[bool]] = {}
+        self.phone_confirmed_tracks: set[str] = set()
         self.pose_debug_enabled = bool(os.environ.get("POSE_DEBUG"))
         self._last_pose_debug: dict | None = None
         self._last_smoking_debug: dict | None = None
         self.pose_debug_metrics: list[dict] = []
         self.smoking_history: dict[str, deque[bool]] = {}
         self.smoking_pose_history: dict[str, deque[bool]] = {}
+        self.smoking_confirmed_tracks: set[str] = set()
         self.seatbelt_history: dict[str, deque[str]] = {}
         self.seatbelt_cache: dict[str, SeatbeltClassificationResult] = {}
+        self.seatbelt_confirmed_labels: dict[str, str] = {}
+        self.seatbelt_cumulative_counts: dict[str, dict[str, int]] = {}
+        self.vehicle_type_cache: dict[str, VehicleBodyTypeResult] = {}
+        self.vehicle_type_votes: dict[str, Counter[str]] = {}
+        self.vehicle_type_confidence_sums: dict[str, dict[str, float]] = {}
         self.helmet_history: dict[str, deque[str]] = {}
         self.helmet_cache: dict[str, list[ObjectDetectionResult]] = {}
         # Tracks that have shown a confirmed phone/cigarette behavior at any
@@ -956,6 +999,61 @@ class OfflinePipeline:
             state=track.state,
             updated_in_frame=track.updated_in_frame,
         )
+
+    def _vehicle_type_for_track(
+        self,
+        *,
+        track: Track,
+        frame: np.ndarray,
+        vehicle_bbox: BoundingBox | None,
+        sample_count: int,
+    ) -> VehicleBodyTypeResult | None:
+        if self.vehicle_type_classifier is None:
+            return None
+        track_id = str(track.track_id)
+        should_run = (
+            track_id not in self.vehicle_type_cache
+            or sample_count % self.vehicle_type_run_interval_frames == 0
+        )
+        if should_run and vehicle_bbox is not None:
+            try:
+                result = self.vehicle_type_classifier.predict_vehicle(
+                    frame,
+                    vehicle_bbox,
+                    coarse_label=track.vehicle_label,
+                    coarse_confidence=track.vehicle_conf,
+                )
+            except Exception:  # noqa: BLE001 - body-style classifier must not crash inference
+                result = VehicleBodyTypeClassifier.fallback(track.vehicle_label, track.vehicle_conf)
+            coarse_body_fallback = result.model_name == "yolo-coco" and result.vehicle_type in {"car", "truck"}
+            if result.vehicle_type is not None and not coarse_body_fallback:
+                votes = self.vehicle_type_votes.setdefault(track_id, Counter())
+                confidence_sums = self.vehicle_type_confidence_sums.setdefault(track_id, {})
+                votes[result.vehicle_type] += 1
+                confidence_sums[result.vehicle_type] = (
+                    confidence_sums.get(result.vehicle_type, 0.0) + float(result.confidence or 0.0)
+                )
+                best_type, _best_count = max(
+                    votes.items(),
+                    key=lambda item: (
+                        item[1],
+                        confidence_sums.get(item[0], 0.0) / max(1, item[1]),
+                    ),
+                )
+                best_conf = confidence_sums.get(best_type, 0.0) / max(1, votes[best_type])
+                self.vehicle_type_cache[track_id] = VehicleBodyTypeResult(
+                    vehicle_type=best_type,
+                    confidence=best_conf,
+                    display_label=VehicleBodyTypeClassifier.DISPLAY_LABELS.get(
+                        best_type,
+                        best_type.replace("_", " ").title(),
+                    ),
+                    model_name=result.model_name,
+                )
+        cached = self.vehicle_type_cache.get(track_id)
+        if cached is not None:
+            return cached
+        return VehicleBodyTypeClassifier.fallback(track.vehicle_label, track.vehicle_conf)
 
     def _source_tracks_for_scene_calibration(self, selection, low_frame: np.ndarray, source_frame: np.ndarray) -> list[Track]:  # noqa: ANN001
         preferred_tracks = selection.active_tracks if selection.active_tracks else selection.visible_tracks
@@ -1447,9 +1545,15 @@ class OfflinePipeline:
 
     def _clear_track_runtime_state(self, track_id: str) -> None:
         self._clear_anchor_dependent_state(track_id)
+        self.vehicle_type_cache.pop(track_id, None)
+        self.vehicle_type_votes.pop(track_id, None)
+        self.vehicle_type_confidence_sums.pop(track_id, None)
+        self.seatbelt_confirmed_labels.pop(track_id, None)
+        self.seatbelt_cumulative_counts.pop(track_id, None)
         phone_pose_history = self.phone_pose_history.get(track_id)
         if phone_pose_history is not None:
             phone_pose_history.clear()
+        self.phone_confirmed_tracks.discard(track_id)
         self._object_behavior_tracks.discard(track_id)
         self._dangerous_since.pop(track_id, None)
         self.motion_weaving_state.clear(track_id)
@@ -1460,6 +1564,7 @@ class OfflinePipeline:
         smoking_pose_history = self.smoking_pose_history.get(track_id)
         if smoking_pose_history is not None:
             smoking_pose_history.clear()
+        self.smoking_confirmed_tracks.discard(track_id)
         helmet_history = self.helmet_history.get(track_id)
         if helmet_history is not None:
             helmet_history.clear()
@@ -1699,12 +1804,14 @@ class OfflinePipeline:
         current_phone = any(box.confidence >= self.phone_confidence_threshold for box in phone_boxes)
         history.append(current_phone)
         strong_phone = sum(1 for flag in history if flag) >= self.phone_required_hits
+        if strong_phone:
+            self.phone_confirmed_tracks.add(track_id)
         max_confidence = max((box.confidence for box in phone_boxes), default=0.0)
         records = [
             SupportingObjectRecord(label=box.label, confidence=box.confidence, bbox=box.bbox)
             for box in phone_boxes
         ]
-        return strong_phone, records, max_confidence
+        return track_id in self.phone_confirmed_tracks, records, max_confidence
 
     # --- Pose-based phone-call detection ---------------------------------
     # The "cell phone" object detector is blind to phone-to-ear calling (the
@@ -1914,12 +2021,18 @@ class OfflinePipeline:
     def _update_phone_pose_evidence(self, track_id: str, hit: bool) -> bool:
         history = self.phone_pose_history.setdefault(track_id, deque(maxlen=self.pose_phone_window_frames))
         history.append(hit)
-        return sum(1 for flag in history if flag) >= self.pose_phone_required_hits
+        strong_phone_pose = sum(1 for flag in history if flag) >= self.pose_phone_required_hits
+        if strong_phone_pose:
+            self.phone_confirmed_tracks.add(track_id)
+        return track_id in self.phone_confirmed_tracks
 
     def _update_smoking_pose_evidence(self, track_id: str, hit: bool) -> bool:
         history = self.smoking_pose_history.setdefault(track_id, deque(maxlen=self.pose_smoking_window_frames))
         history.append(hit)
-        return sum(1 for flag in history if flag) >= self.pose_smoking_required_hits
+        strong_smoking_pose = sum(1 for flag in history if flag) >= self.pose_smoking_required_hits
+        if strong_smoking_pose:
+            self.smoking_confirmed_tracks.add(track_id)
+        return track_id in self.smoking_confirmed_tracks
 
     def _update_smoking_evidence(
         self,
@@ -1930,12 +2043,15 @@ class OfflinePipeline:
         current_smoking = bool(smoking_boxes)
         history.append(current_smoking)
         strong_smoking = sum(1 for flag in history if flag) >= self.smoking_required_hits
+        if strong_smoking:
+            self.smoking_confirmed_tracks.add(track_id)
         max_confidence = max((box.confidence for box in smoking_boxes), default=0.0)
         records = [
             SupportingObjectRecord(label=box.label, confidence=box.confidence, bbox=box.bbox)
             for box in smoking_boxes
         ]
-        return strong_smoking, (records if strong_smoking else []), max_confidence
+        confirmed = track_id in self.smoking_confirmed_tracks
+        return confirmed, (records if confirmed and smoking_boxes else []), max_confidence
 
     def _detect_cabin_supporting_objects(
         self,
@@ -2364,15 +2480,17 @@ class OfflinePipeline:
         roi_height = driver_roi_bbox.y_max - driver_roi_bbox.y_min
         if roi_width <= 0 or roi_height <= 0:
             return None
-        expand_x = int(round(roi_width * self.seatbelt_roi_expand_ratio))
-        expand_y = int(round(roi_height * self.seatbelt_roi_expand_ratio))
+        expand_x = int(round(roi_width * self.seatbelt_roi_expand_x_ratio))
+        expand_y = int(round(roi_height * self.seatbelt_roi_expand_y_ratio))
         x_min = max(vehicle_bbox.x_min, driver_roi_bbox.x_min - expand_x)
         x_max = min(vehicle_bbox.x_max, driver_roi_bbox.x_max + expand_x)
+        configured_y_min = driver_roi_bbox.y_min + int(round(roi_height * self.seatbelt_torso_top_ratio))
         if face_anchor_bbox is not None:
             face_height = max(1, face_anchor_bbox.y_max - face_anchor_bbox.y_min)
-            y_min = max(driver_roi_bbox.y_min, int(face_anchor_bbox.y_max - (0.08 * face_height)))
+            face_guided_y_min = int(face_anchor_bbox.y_max - (0.08 * face_height))
+            y_min = max(driver_roi_bbox.y_min, min(configured_y_min, face_guided_y_min))
         else:
-            y_min = driver_roi_bbox.y_min + int(round(roi_height * self.seatbelt_torso_top_ratio))
+            y_min = configured_y_min
         y_max = driver_roi_bbox.y_min + int(round(roi_height * self.seatbelt_torso_bottom_ratio))
         y_min = max(vehicle_bbox.y_min, y_min - expand_y)
         y_max = min(vehicle_bbox.y_max, y_max + expand_y)
@@ -2398,10 +2516,31 @@ class OfflinePipeline:
 
     def _seatbelt_label_from_history(self, track_id: str) -> str:
         history = self.seatbelt_history.get(track_id)
+        confirmed_label = self.seatbelt_confirmed_labels.get(track_id)
+        cumulative_counts = self.seatbelt_cumulative_counts.get(track_id, {})
         if not history:
-            return "seatbelt:unknown"
-        present_hits = sum(1 for label in history if label == "seatbelt:present")
-        absent_hits = sum(1 for label in history if label == "seatbelt:absent")
+            if int(cumulative_counts.get("seatbelt:present", 0)) >= 1:
+                self.seatbelt_confirmed_labels[track_id] = "seatbelt:present"
+                return "seatbelt:present"
+            return confirmed_label or "seatbelt:unknown"
+        present_hits = max(
+            sum(1 for label in history if label == "seatbelt:present"),
+            int(cumulative_counts.get("seatbelt:present", 0)),
+        )
+        absent_hits = max(
+            sum(1 for label in history if label == "seatbelt:absent"),
+            int(cumulative_counts.get("seatbelt:absent", 0)),
+        )
+        if present_hits >= 1:
+            self.seatbelt_confirmed_labels[track_id] = "seatbelt:present"
+            return "seatbelt:present"
+        if confirmed_label == "seatbelt:present":
+            return confirmed_label
+        if absent_hits >= self.seatbelt_required_hits and confirmed_label is None:
+            self.seatbelt_confirmed_labels[track_id] = "seatbelt:absent"
+            return "seatbelt:absent"
+        if confirmed_label is not None:
+            return confirmed_label
         if present_hits < self.seatbelt_required_hits and absent_hits < self.seatbelt_required_hits:
             return "seatbelt:unknown"
         if absent_hits > present_hits:
@@ -2426,10 +2565,15 @@ class OfflinePipeline:
         if update_history:
             history = self.seatbelt_history.setdefault(track_id, deque(maxlen=self.seatbelt_window_frames))
             history.append(current_label)
+            if current_label in {"seatbelt:present", "seatbelt:absent"}:
+                counts = self.seatbelt_cumulative_counts.setdefault(track_id, {})
+                counts[current_label] = counts.get(current_label, 0) + 1
         smoothed_label = self._seatbelt_label_from_history(track_id)
         confidence = float(result.confidence) if result is not None else 0.0
         if result is None:
             return smoothed_label, [], [], confidence
+        if smoothed_label != current_label and smoothed_label != "seatbelt:unknown":
+            return smoothed_label, [], [], 0.0
         object_result = ObjectDetectionResult(
             label=smoothed_label,
             confidence=confidence,
@@ -2852,6 +2996,8 @@ class OfflinePipeline:
             event = frame_events.get(track.track_id)
             vehicle_text = f"id:{track.track_id} {track.state}"
             if event is not None:
+                if event.vehicle_type_label:
+                    vehicle_text = f"{vehicle_text} type:{event.vehicle_type_label}"
                 # Show every confirmed violation, not just the single primary
                 # behavior label: phone_call and smoking can co-occur and both
                 # belong on the overlay (the data carries both in derived_labels).
@@ -3167,9 +3313,18 @@ class OfflinePipeline:
         new_track_boost_frames = self._compute_duration_frames(self.new_track_boost_seconds, sampled_frame_ms)
         cabin_cache_ttl_ms = int(round(self.cabin_cache_ttl_seconds * 1000.0))
         self.phone_history = {}
+        self.phone_pose_history = {}
+        self.phone_confirmed_tracks = set()
         self.smoking_history = {}
+        self.smoking_pose_history = {}
+        self.smoking_confirmed_tracks = set()
         self.seatbelt_history = {}
         self.seatbelt_cache = {}
+        self.seatbelt_confirmed_labels = {}
+        self.seatbelt_cumulative_counts = {}
+        self.vehicle_type_cache = {}
+        self.vehicle_type_votes = {}
+        self.vehicle_type_confidence_sums = {}
         self.helmet_history = {}
         self.helmet_cache = {}
         self._object_behavior_tracks = set()
@@ -3247,6 +3402,12 @@ class OfflinePipeline:
                 source_vehicle_bbox = self._scale_bbox(track.bbox, low_frame, source_frame)
                 source_driver_roi_bbox = self._scale_bbox(driver_roi_bbox, low_frame, source_frame)
                 source_face_anchor_bbox = self._scale_bbox(face_anchor_bbox, low_frame, source_frame)
+                vehicle_type_result = self._vehicle_type_for_track(
+                    track=track,
+                    frame=source_frame,
+                    vehicle_bbox=source_vehicle_bbox,
+                    sample_count=sample_count,
+                )
                 anchor_valid, anchor_validity_tag = self._anchor_validity(driver_roi_bbox, visible_ratio, face_anchor_conf)
                 if anchor_validity_tag is not None:
                     driver_anchor_tags = list(driver_anchor_tags) + [anchor_validity_tag]
@@ -3420,9 +3581,9 @@ class OfflinePipeline:
                 if anchor_valid:
                     strong_phone, phone_supporting_pre, phone_conf_pre = self._update_phone_evidence(track_id, phone_boxes_pre)
                 else:
-                    strong_phone = False
+                    strong_phone = track_id in self.phone_confirmed_tracks
                     phone_supporting_pre = []
-                    phone_conf_pre = 0.0
+                    phone_conf_pre = self.phone_confidence_threshold if strong_phone else 0.0
                 # Pose gesture is an independent phone-call signal: OR it in so a
                 # detected call counts even without a face anchor or visible phone.
                 if strong_phone_pose:
@@ -3468,7 +3629,7 @@ class OfflinePipeline:
                                 seatbelt_conf_pre,
                             ) = self._update_seatbelt_evidence(track_id, cached_seatbelt, update_history=False)
                     else:
-                        seatbelt_label_pre = "seatbelt:unknown"
+                        seatbelt_label_pre = self.seatbelt_confirmed_labels.get(track_id, "seatbelt:unknown")
                 helmet_label_pre: str | None = None
                 helmet_boxes_pre: list[ObjectDetectionResult] = []
                 helmet_supporting_pre: list[SupportingObjectRecord] = []
@@ -3671,6 +3832,7 @@ class OfflinePipeline:
                         "helmet_boxes_pre": helmet_boxes_pre,
                         "helmet_supporting_pre": helmet_supporting_pre,
                         "helmet_conf_pre": helmet_conf_pre,
+                        "vehicle_type_result": vehicle_type_result,
                         "smoking_search_roi": smoking_search_roi,
                         "source_vehicle_bbox": source_vehicle_bbox,
                         "plate_bbox_pre": plate_bbox_pre,
@@ -3743,6 +3905,7 @@ class OfflinePipeline:
                 helmet_boxes_post = analysis["helmet_boxes_pre"]
                 helmet_supporting_post = analysis["helmet_supporting_pre"]
                 helmet_conf_post = analysis["helmet_conf_pre"]
+                vehicle_type_result = analysis["vehicle_type_result"]
                 ocr_post = analysis["ocr_pre"]
                 final_plate_bbox = analysis["plate_bbox_pre"]
                 final_plate_conf = analysis["plate_conf_pre"]
@@ -3787,7 +3950,11 @@ class OfflinePipeline:
                         behavior_post = self._final_behavior(
                             strong_phone=strong_phone,
                             phone_conf=phone_conf_post,
-                            smoking_detected=bool(smoking_boxes_post) or bool(analysis["strong_smoking_pose"]),
+                            smoking_detected=(
+                                bool(smoking_boxes_post)
+                                or bool(analysis["strong_smoking_pose"])
+                                or track.track_id in self.smoking_confirmed_tracks
+                            ),
                             smoking_conf=max((box.confidence for box in smoking_boxes_post), default=0.0),
                         )
 
@@ -3796,15 +3963,10 @@ class OfflinePipeline:
                     face_orientation_label,
                     frame_timestamp_ms,
                 )
-                # Secondary smoking (surfaced ALONGSIDE a different primary
-                # behavior such as phone_call) is taken ONLY from the high-
-                # precision pose mouth-ROI path. The main cigarette object
-                # detector, when it fires on a phone-primary frame, is almost
-                # always a hand-at-face false positive (its confidence range
-                # overlaps real smoking and it cannot self-distinguish), so it
-                # must not augment a phone frame. The main detector still drives
-                # the PRIMARY smoking label when smoking stands alone.
-                also_smoking = bool(analysis["strong_smoking_pose"])
+                # Secondary smoking can be carried beside a phone primary once
+                # the track has enough cigarette evidence. Do not invent boxes
+                # on missed frames; the latched state only affects labels.
+                also_smoking = bool(analysis["strong_smoking_pose"]) or track.track_id in self.smoking_confirmed_tracks
                 weaving_bbox = source_vehicle_bbox if source_vehicle_bbox is not None else track.bbox
                 weaving_result = self.motion_weaving_state.update(
                     track_id=track.track_id,
@@ -3867,6 +4029,12 @@ class OfflinePipeline:
                     ts_ms=frame_timestamp_ms,
                     track_id=track.track_id,
                     vehicle_bbox=source_vehicle_bbox if source_vehicle_bbox is not None else track.bbox,
+                    vehicle_label=track.vehicle_label,
+                    vehicle_conf=track.vehicle_conf,
+                    vehicle_type=vehicle_type_result.vehicle_type if vehicle_type_result is not None else None,
+                    vehicle_type_label=vehicle_type_result.display_label if vehicle_type_result is not None else None,
+                    vehicle_type_conf=vehicle_type_result.confidence if vehicle_type_result is not None else None,
+                    vehicle_type_model=vehicle_type_result.model_name if vehicle_type_result is not None else None,
                     plate_bbox=final_plate_bbox,
                     plate_text=ocr_post.text,
                     ocr_conf=ocr_post.confidence,
@@ -4062,6 +4230,7 @@ def run_offline_pipeline(
         raise ValueError(msg)
     pipeline = OfflinePipeline(
         vehicle_detector=bundle.vehicle_detector,
+        vehicle_type_classifier=bundle.vehicle_type_classifier,
         plate_detector=bundle.plate_detector,
         face_anchor_model=bundle.face_anchor_model,
         phone_detector=bundle.phone_detector,
@@ -4078,6 +4247,7 @@ def run_offline_pipeline(
         ocr_model=bundle.ocr_model,
         qod_scorer=bundle.qod_scorer,
         model_version=str(config["version"]),
+        vehicle_type_run_interval_frames=int((config.get("vehicle_type_classifier") or {}).get("run_interval_frames", 8)),
         scene_calibration=scene_calibration,
         sample_every_n_frames=int(config["pipeline"]["sample_every_n_frames"]),
         max_analyzed_tracks_per_frame=int(config["pipeline"]["max_analyzed_tracks_per_frame"]),
@@ -4137,6 +4307,16 @@ def run_offline_pipeline(
         seatbelt_window_frames=int(seatbelt_config.get("window_frames", 4)),
         seatbelt_run_interval_frames=int(seatbelt_config.get("run_interval_frames", 4)),
         seatbelt_roi_expand_ratio=float(seatbelt_config.get("roi_expand_ratio", 0.08)),
+        seatbelt_roi_expand_x_ratio=(
+            None
+            if "roi_expand_x_ratio" not in seatbelt_config
+            else float(seatbelt_config.get("roi_expand_x_ratio", 0.08))
+        ),
+        seatbelt_roi_expand_y_ratio=(
+            None
+            if "roi_expand_y_ratio" not in seatbelt_config
+            else float(seatbelt_config.get("roi_expand_y_ratio", 0.08))
+        ),
         seatbelt_torso_top_ratio=float(seatbelt_config.get("torso_top_ratio", 0.18)),
         seatbelt_torso_bottom_ratio=float(seatbelt_config.get("torso_bottom_ratio", 0.92)),
         seatbelt_vehicle_class_names={

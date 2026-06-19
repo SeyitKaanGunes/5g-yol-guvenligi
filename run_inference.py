@@ -98,8 +98,11 @@ def summarize(output_dir: Path) -> str:
     rows = [json.loads(line) for line in events_path.open(encoding="utf-8")]
     labels: Counter[str] = Counter()
     plates: Counter[str] = Counter()
+    vehicle_types: Counter[str] = Counter()
     speeds: list[float] = []
     for event in rows:
+        if event.get("vehicle_type_label"):
+            vehicle_types[str(event["vehicle_type_label"])] += 1
         for label in event.get("derived_labels") or []:
             if label.startswith("speed_kmh:"):
                 speeds.append(float(label.split(":", 1)[1]))
@@ -117,6 +120,9 @@ def summarize(output_dir: Path) -> str:
     if plates:
         text, count = plates.most_common(1)[0]
         lines.append(f"  dominant plaka: {text} ({count} kare)")
+    if vehicle_types:
+        text, count = vehicle_types.most_common(1)[0]
+        lines.append(f"  dominant arac turu: {text} ({count} kare)")
     if speeds:
         speeds_sorted = sorted(speeds)
         median = speeds_sorted[len(speeds_sorted) // 2]

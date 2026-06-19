@@ -35,6 +35,14 @@
     "image_size": 960,
     "class_names": ["car", "truck", "bus", "motorcycle"]
   },
+  "vehicle_type_classifier": {
+    "enabled": true,
+    "model_id": "Jordo23/vehicle-classifier",
+    "min_confidence": 0.05,
+    "run_interval_frames": 8,
+    "classify_vehicle_labels": ["car", "truck"],
+    "_note": "Car/truck crop'lari icin MIT lisansli Jordo23 modelinden body-style tahmini yapar: sedan, suv, hatchback, pickup, van, coupe vb. Raw marka/model label'i event'e yazilmaz; sadece temiz tur alanlari saklanir."
+  },
   "plate_detector": {
     "model_path": "artifacts/models/plate_detector/ready/license_plate_yolov8n.pt",
     "score_threshold": 0.22,
@@ -175,10 +183,12 @@
     "image_size": 224,
     "required_hits": 2,
     "window_frames": 4,
-    "run_interval_frames": 4,
+    "run_interval_frames": 1,
     "roi_expand_ratio": 0.08,
-    "torso_top_ratio": 0.18,
-    "torso_bottom_ratio": 0.92,
+    "roi_expand_x_ratio": 1.10,
+    "roi_expand_y_ratio": 0.0,
+    "torso_top_ratio": 0.0,
+    "torso_bottom_ratio": 2.50,
     "vehicle_class_names": ["vehicle", "car", "truck", "bus"],
     "present_class_names": ["seatbelt", "seat_belt"],
     "absent_class_names": ["no_seatbelt", "noseatbelt", "no-seatbelt"],

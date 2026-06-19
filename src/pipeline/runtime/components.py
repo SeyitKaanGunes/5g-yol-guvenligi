@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import csv
 import io
 import json
+import os
 import subprocess
 import tempfile
 import re
@@ -50,6 +52,14 @@ class ObjectDetectionResult:
     label: str
     confidence: float
     bbox: BoundingBox
+
+
+@dataclass(slots=True)
+class VehicleBodyTypeResult:
+    vehicle_type: str | None
+    confidence: float | None
+    display_label: str | None
+    model_name: str | None
 
 
 @dataclass(slots=True)
@@ -266,6 +276,230 @@ class DetectorModel:
             )
             for detection in detections
         ]
+
+
+class VehicleBodyTypeClassifier:
+    DISPLAY_LABELS = {
+        "bus": "Bus",
+        "car": "Car",
+        "convertible": "Convertible",
+        "coupe": "Coupe",
+        "hatchback": "Hatchback",
+        "minivan": "Minivan",
+        "motorcycle": "Motorcycle",
+        "pickup": "Pickup",
+        "roadster": "Roadster",
+        "sedan": "Sedan",
+        "suv": "SUV",
+        "truck": "Truck",
+        "van": "Van",
+        "wagon": "Wagon",
+    }
+    STYLE_KEYWORDS = [
+        ("pickup", ("pickup", "crew cab", "regular cab", "extended cab", "quad cab", "supercab", "club cab", "sut")),
+        ("minivan", ("minivan",)),
+        ("hatchback", ("hatchback",)),
+        ("suv", ("suv", "crossover")),
+        ("van", ("cargo van", "passenger van", " van")),
+        ("wagon", ("wagon",)),
+        ("convertible", ("convertible",)),
+        ("roadster", ("roadster",)),
+        ("coupe", ("coupe",)),
+        ("sedan", ("sedan",)),
+        ("truck", ("truck", "lorry")),
+    ]
+
+    def __init__(
+        self,
+        model_id: str,
+        *,
+        enabled: bool = True,
+        classify_vehicle_labels: set[str] | None = None,
+        min_confidence: float = 0.05,
+    ) -> None:
+        self.enabled = enabled
+        self.model_id = model_id
+        self.classify_vehicle_labels = classify_vehicle_labels or {"car", "truck"}
+        self.min_confidence = float(min_confidence)
+        self.model = None
+        self.processor = None
+        self.backend: str | None = None
+        self.class_labels: dict[int, str] | None = None
+        self.device, _device_name = _resolve_torch_device()
+
+    @classmethod
+    def fallback(cls, coarse_label: str | None, confidence: float | None = None) -> VehicleBodyTypeResult:
+        normalized = cls._normalize_coarse_label(coarse_label)
+        vehicle_type = normalized if normalized in {"car", "truck", "bus", "motorcycle"} else None
+        return VehicleBodyTypeResult(
+            vehicle_type=vehicle_type,
+            confidence=confidence if vehicle_type is not None else None,
+            display_label=cls.DISPLAY_LABELS.get(vehicle_type) if vehicle_type is not None else None,
+            model_name="yolo-coco" if vehicle_type is not None else None,
+        )
+
+    @staticmethod
+    def _normalize_coarse_label(label: str | None) -> str | None:
+        if not label:
+            return None
+        normalized = str(label).strip().lower().replace(" ", "_")
+        aliases = {
+            "bike": "motorcycle",
+            "motorbike": "motorcycle",
+            "lorry": "truck",
+        }
+        return aliases.get(normalized, normalized)
+
+    @classmethod
+    def _body_type_from_label(cls, raw_label: str | None) -> str | None:
+        if not raw_label:
+            return None
+        label = f" {str(raw_label).strip().lower().replace('_', ' ')} "
+        for vehicle_type, keywords in cls.STYLE_KEYWORDS:
+            if any(keyword in label for keyword in keywords):
+                return vehicle_type
+        return None
+
+    @classmethod
+    def _display_label(cls, vehicle_type: str | None) -> str | None:
+        if vehicle_type is None:
+            return None
+        return cls.DISPLAY_LABELS.get(vehicle_type, vehicle_type.replace("_", " ").title())
+
+    def _label_for_index(self, class_index: int) -> str:
+        if self.class_labels is not None:
+            return str(self.class_labels.get(int(class_index), ""))
+        labels = self.model.config.id2label
+        return str(labels.get(class_index) or labels.get(str(class_index), ""))
+
+    def _body_type_scores(self, scores) -> dict[str, float]:  # noqa: ANN001
+        body_type_scores: dict[str, float] = {}
+        for class_index, score in enumerate(scores.detach().cpu().tolist()):
+            raw_label = self._label_for_index(class_index)
+            vehicle_type = self._body_type_from_label(raw_label)
+            if vehicle_type is None:
+                continue
+            body_type_scores[vehicle_type] = body_type_scores.get(vehicle_type, 0.0) + float(score)
+        return body_type_scores
+
+    def _load(self) -> None:
+        if self.model is not None and self.processor is not None:
+            return
+        if self.model_id == "Jordo23/vehicle-classifier":
+            self._load_jordo23()
+            return
+        self._load_transformers()
+
+    def _load_transformers(self) -> None:
+        try:
+            import torch
+            from transformers import AutoImageProcessor, AutoModelForImageClassification, ViTImageProcessor
+        except ModuleNotFoundError as exc:
+            msg = "transformers/torch bagimliligi eksik."
+            raise DependencyMissingError(msg) from exc
+        try:
+            self.processor = AutoImageProcessor.from_pretrained(self.model_id, local_files_only=True)
+        except ValueError:
+            self.processor = ViTImageProcessor.from_pretrained(self.model_id, local_files_only=True)
+        self.model = AutoModelForImageClassification.from_pretrained(self.model_id, local_files_only=True)
+        if self.device is not None:
+            self.model.to(self.device)
+        self.model.eval()
+        self._torch = torch
+        self.backend = "transformers"
+
+    def _load_jordo23(self) -> None:
+        try:
+            import torch
+            import timm
+            from huggingface_hub import snapshot_download
+            from torchvision import transforms
+        except ModuleNotFoundError as exc:
+            msg = "Jordo23 vehicle classifier icin torch/timm/torchvision/huggingface_hub bagimliligi eksik."
+            raise DependencyMissingError(msg) from exc
+        snapshot_dir = Path(snapshot_download(self.model_id, local_files_only=True))
+        checkpoint_path = snapshot_dir / "vehicle_classifier.pth"
+        if not checkpoint_path.exists():
+            msg = f"Jordo23 vehicle classifier agirliklari bulunamadi: {checkpoint_path}"
+            raise ModelArtifactError(msg)
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        state_dict = checkpoint.get("model_state") if isinstance(checkpoint, dict) else checkpoint
+        if state_dict is None:
+            msg = f"Jordo23 checkpoint beklenen model_state alanini icermiyor: {checkpoint_path}"
+            raise ModelArtifactError(msg)
+        num_classes = int(checkpoint.get("num_classes", 8949)) if isinstance(checkpoint, dict) else 8949
+        architecture = str(checkpoint.get("architecture", "efficientnet_b4")) if isinstance(checkpoint, dict) else "efficientnet_b4"
+        self.model = timm.create_model(architecture, pretrained=False, num_classes=num_classes)
+        self.model.load_state_dict(state_dict)
+        if self.device is not None:
+            self.model.to(self.device)
+        self.model.eval()
+        class_mapping = checkpoint.get("class_mapping") if isinstance(checkpoint, dict) else None
+        if class_mapping:
+            self.class_labels = {int(index): str(label) for index, label in class_mapping.items()}
+        else:
+            mapping_path = snapshot_dir / "class_mapping.csv"
+            with mapping_path.open(encoding="utf-8", newline="") as handle:
+                self.class_labels = {
+                    int(row["global_class_id"]): str(row["class_name"])
+                    for row in csv.DictReader(handle)
+                }
+        image_size = 380
+        if isinstance(checkpoint, dict):
+            image_size = int(((checkpoint.get("config") or {}).get("data") or {}).get("image_size", image_size))
+        self.processor = transforms.Compose(
+            [
+                transforms.Resize((image_size, image_size)),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            ]
+        )
+        self._torch = torch
+        self.backend = "jordo23"
+
+    def predict_vehicle(
+        self,
+        frame,
+        vehicle_bbox: BoundingBox | None,
+        *,
+        coarse_label: str | None,
+        coarse_confidence: float | None = None,
+    ) -> VehicleBodyTypeResult:  # noqa: ANN001
+        coarse = self._normalize_coarse_label(coarse_label)
+        if not self.enabled or coarse not in self.classify_vehicle_labels or vehicle_bbox is None:
+            return self.fallback(coarse, coarse_confidence)
+        crop = frame[vehicle_bbox.y_min:vehicle_bbox.y_max, vehicle_bbox.x_min:vehicle_bbox.x_max]
+        if crop.size == 0:
+            return self.fallback(coarse, coarse_confidence)
+        self._load()
+        rgb_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+        image = Image.fromarray(rgb_crop)
+        if self.backend == "jordo23":
+            inputs = self.processor(image).unsqueeze(0)
+            if self.device is not None:
+                inputs = inputs.to(self.device)
+            with self._torch.no_grad():
+                logits = self.model(inputs)
+                scores = self._torch.softmax(logits, dim=-1)[0]
+        else:
+            inputs = self.processor(images=image, return_tensors="pt")
+            if self.device is not None:
+                inputs = {key: value.to(self.device) for key, value in inputs.items()}
+            with self._torch.no_grad():
+                logits = self.model(**inputs).logits
+                scores = self._torch.softmax(logits, dim=-1)[0]
+        body_type_scores = self._body_type_scores(scores)
+        if not body_type_scores:
+            return self.fallback(coarse, coarse_confidence)
+        vehicle_type, confidence_value = max(body_type_scores.items(), key=lambda item: item[1])
+        if confidence_value < self.min_confidence:
+            return self.fallback(coarse, coarse_confidence)
+        return VehicleBodyTypeResult(
+            vehicle_type=vehicle_type,
+            confidence=confidence_value,
+            display_label=self._display_label(vehicle_type),
+            model_name=self.model_id,
+        )
 
 
 class PlateDetectorModel:
@@ -733,9 +967,13 @@ class MediaPipeFaceFatigueModel:
         self.face_expand_ratio = face_expand_ratio
         self.mp = mp
         self.vision = vision
+        base_options = python.BaseOptions(
+            model_asset_path=str(model_asset_path),
+            delegate=python.BaseOptions.Delegate.CPU,
+        )
         self.landmarker = vision.FaceLandmarker.create_from_options(
             vision.FaceLandmarkerOptions(
-                base_options=python.BaseOptions(model_asset_path=str(model_asset_path)),
+                base_options=base_options,
                 running_mode=vision.RunningMode.VIDEO,
                 num_faces=1,
                 output_face_blendshapes=True,
@@ -1137,22 +1375,36 @@ class PaddleOCROnnxModel:
             msg = "onnx-paddleocr bagimliligi eksik."
             raise DependencyMissingError(msg) from exc
         probe = probe_onnxruntime_cuda_session(rec_model)
-        if not bool(probe["session_uses_cuda"]):
+        allow_cpu_ocr = os.environ.get("ALLOW_ONNX_CPU_OCR") == "1"
+        if bool(probe["session_uses_cuda"]):
+            rec_session = create_onnxruntime_cuda_session(rec_model)
+        elif allow_cpu_ocr:
+            try:
+                import onnxruntime as ort
+            except ModuleNotFoundError as exc:
+                msg = "onnxruntime bagimliligi eksik."
+                raise DependencyMissingError(msg) from exc
+            try:
+                rec_session = ort.InferenceSession(str(rec_model), providers=["CPUExecutionProvider"])
+            except Exception as exc:
+                msg = f"ONNX Runtime CPU OCR oturumu acilamadi: {exc}"
+                raise ModelArtifactError(msg) from exc
+        else:
             missing = ", ".join(str(name) for name in probe["missing_dlls"]) or "none"
             msg = f"ONNX Runtime CUDA acilamadi: {probe['detail']} | eksik_dll={missing}"
             raise ModelArtifactError(msg)
         parser = infer_args()
         inference_args_dict = {action.dest: action.default for action in parser._actions}
         params = argparse.Namespace(**inference_args_dict)
-        # Build the canonical ORT CUDA session ourselves so the package default
-        # cannot drop cuDNN convs into fallback mode.
+        # Build the ORT session ourselves so the package default cannot choose
+        # a provider silently.
         params.use_gpu = False
         params.use_angle_cls = False
         params.drop_score = min_confidence
         params.rec_model_dir = str(rec_model)
         params.rec_char_dict_path = str(dict_path)
         self.engine = TextRecognizer(params)
-        self.engine.rec_onnx_session = create_onnxruntime_cuda_session(rec_model)
+        self.engine.rec_onnx_session = rec_session
         self.engine.rec_input_name = self.engine.get_input_name(self.engine.rec_onnx_session)
         self.engine.rec_output_name = self.engine.get_output_name(self.engine.rec_onnx_session)
         self.allowlist = allowlist

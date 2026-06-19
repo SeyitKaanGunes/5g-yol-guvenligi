@@ -21,6 +21,12 @@ class EventRecord(BaseModel):
     ts_ms: int = Field(ge=0)
     track_id: str = Field(min_length=1)
     vehicle_bbox: BoundingBox
+    vehicle_label: str | None = None
+    vehicle_conf: float | None = Field(default=None, ge=0.0, le=1.0)
+    vehicle_type: str | None = None
+    vehicle_type_label: str | None = None
+    vehicle_type_conf: float | None = Field(default=None, ge=0.0, le=1.0)
+    vehicle_type_model: str | None = None
     plate_bbox: BoundingBox | None = None
     plate_text: str | None = None
     ocr_conf: float | None = Field(default=None, ge=0.0, le=1.0)
