@@ -1,0 +1,11 @@
+appId: com.softtech.safety
+---
+- launchApp:
+    clearState: false
+- assertVisible: "Numaranı sessizce doğrula"
+- takeScreenshot: "01-before-submit"
+- scrollUntilVisible:
+    element: "Sessiz doğrulamayı başlat"
+    direction: DOWN
+- tapOn: "Sessiz doğrulamayı başlat"
+- takeScreenshot: "02-after-submit"

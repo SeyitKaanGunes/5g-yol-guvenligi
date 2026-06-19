@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "teknofest-cv-poc"
+version = "0.1.0"
+description = "Offline computer vision PoC for the TEKNOFEST 5G road safety challenge."
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "fastapi",
+  "huggingface_hub",
+  "numpy",
+  "opencv-python-headless",
+  "pillow",
+  "pyyaml",
+  "pytesseract",
+  "redis",
+  "scipy",
+  "sqlalchemy",
+  "safetensors",
+  "torch",
+  "transformers",
+  "ultralytics",
+  "uvicorn",
+  "mediapipe",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

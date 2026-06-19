@@ -1,0 +1,35 @@
+appId: com.softtech.safety
+---
+- launchApp:
+    clearState: false
+- runFlow:
+    when:
+      visible: "Numaranı sessizce doğrula"
+    commands:
+      - scrollUntilVisible:
+          element: "Sessiz doğrulamayı başlat"
+          direction: DOWN
+      - tapOn: "Sessiz doğrulamayı başlat"
+- extendedWaitUntil:
+    visible: "Aktif operasyon"
+    timeout: 10000
+- takeScreenshot: "01-dashboard"
+- tapOn: "Canlı, tab, 2 of 3"
+- extendedWaitUntil:
+    visible: "Olayları önem sırasıyla izle"
+    timeout: 10000
+- takeScreenshot: "02-live-detections"
+- tapOn: "Ağ"
+- assertVisible: "Canlı bağlantı görünümü"
+- takeScreenshot: "03-live-network"
+- tapOn: "Araç"
+- assertVisible: "Araç odaklı metrikler"
+- takeScreenshot: "04-live-vehicle"
+- tapOn: "Olaylar, tab, 3 of 3"
+- extendedWaitUntil:
+    visible: "Geçmiş ve canlı kayıtlar"
+    timeout: 5000
+- takeScreenshot: "05-events-alerts"
+- tapOn: "Tüm kayıtlar"
+- assertVisible: "Zaman sıralı olay listesi"
+- takeScreenshot: "06-events-results"

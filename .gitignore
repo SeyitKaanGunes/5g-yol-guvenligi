@@ -1,0 +1,37 @@
+.DS_Store
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.log
+
+# Python packaging/cache
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+
+# JavaScript/React Native dependencies and build outputs
+node_modules/
+mobile/node_modules/
+mobile/android/.gradle/
+mobile/android/app/build/
+mobile/ios/Pods/
+mobile/ios/build/
+mobile/.maestro/artifacts*/
+
+# Runtime/generated artifacts
+outputs*/
+tmp/
+video_frames/
+
+# Helmet module and artifacts are owned by the teammate branch/repo.
+src/teknofest_cv/helmet.py
+tests/test_helmet.py
+scripts/evaluate_external_helmet_detection.py
+models/helmet_yolo11n_best.pt
+helmet_yolo11n_export/
+helmet_yolo11n_export.zip
+notebooks/train_helmet_yolo_colab.ipynb
+outputs_colab_trained_helmet_notebook*.ipynb
+MODEL_LICENSE_AUDIT.md
+OPEN_MODEL_EVAL.md
