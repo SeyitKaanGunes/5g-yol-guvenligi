@@ -39,6 +39,8 @@ REQUIRED_FILES = [
     "artifacts/models/ocr/paddle/ch_PP-OCRv5_rec_server_infer.onnx",
     "artifacts/models/ocr/paddle/ppocrv5_dict.txt",
     "artifacts/models/face_orientation/6DRepNet_300W_LP_AFLW2000.pth",
+    "artifacts/models/seatbelt_classifier/combined_yolov8n_cls/best.pt",
+    "artifacts/models/helmet_detector/combined_yolov8n_v1/best.pt",
     "{CLIP_CACHE}/ViT-B-32.pt",
 ]
 

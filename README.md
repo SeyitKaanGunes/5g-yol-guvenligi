@@ -78,7 +78,9 @@ Her video için `--output-dir` altında:
 
 `derived_labels` davranış ihlallerini taşır: `phone_call`, `smoking`,
 `dangerous_driving`, ayrıca `cabin_distraction_present`,
-`driver_attention_off_center`, `driver_eye_fatigue_risk`, `speed_kmh:<deger>`.
+`driver_attention_off_center`, `driver_eye_fatigue_risk`,
+`seatbelt:present|absent|unknown`, `helmet:present|absent|unknown`,
+`speed_kmh:<deger>`.
 Telefon ve sigara aynı anda görülebildiği için her ikisi de aynı olayda yer
 alabilir.
 

@@ -21,6 +21,7 @@ class Track:
     age: int = 1
     miss_count: int = 0
     vehicle_conf: float = 0.0
+    vehicle_label: str = "vehicle"
     area_ratio: float = 0.0
     total_displacement_px: float = 0.0
     motion_score: float = 0.0
@@ -298,4 +299,32 @@ class TrackManager:
             reverse=True,
         )[: self.max_candidates_per_frame]
         byte_tracks = self.bytetrack.update(ordered_detections, frame_shape)
-        return self.selector.update(byte_tracks, frame_shape)
+        selection = self.selector.update(byte_tracks, frame_shape)
+        self._assign_vehicle_labels(selection.visible_tracks, ordered_detections)
+        return selection
+
+    @staticmethod
+    def _bbox_iou(first: BoundingBox, second: BoundingBox) -> float:
+        x_min = max(first.x_min, second.x_min)
+        y_min = max(first.y_min, second.y_min)
+        x_max = min(first.x_max, second.x_max)
+        y_max = min(first.y_max, second.y_max)
+        if x_max <= x_min or y_max <= y_min:
+            return 0.0
+        intersection = float((x_max - x_min) * (y_max - y_min))
+        union = float(first.area + second.area) - intersection
+        if union <= 0.0:
+            return 0.0
+        return intersection / union
+
+    def _assign_vehicle_labels(self, tracks: list[Track], detections) -> None:  # noqa: ANN001
+        for track in tracks:
+            best_label = "vehicle"
+            best_iou = 0.0
+            for detection in detections:
+                iou = self._bbox_iou(track.bbox, detection.vehicle_bbox)
+                if iou > best_iou:
+                    best_iou = iou
+                    best_label = str(getattr(detection, "vehicle_label", "vehicle") or "vehicle").lower()
+            if best_iou > 0.20:
+                track.vehicle_label = best_label

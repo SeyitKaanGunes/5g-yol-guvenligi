@@ -74,6 +74,18 @@
       "sha256": "9bdcd0e072df0d21e92288b40ea1d1b3cf7173c44728ab9c45c4d673f361e018"
     },
     {
+      "dest": "artifacts/models/seatbelt_classifier/combined_yolov8n_cls/best.pt",
+      "repo_path": "weights/artifacts/models/seatbelt_classifier/combined_yolov8n_cls/best.pt",
+      "bytes": 2964360,
+      "sha256": "04f10a22f113a77f2b40f2d08d2f1b05ecc206fbf7c7b4df5a0a15d186608209"
+    },
+    {
+      "dest": "artifacts/models/helmet_detector/combined_yolov8n_v1/best.pt",
+      "repo_path": "weights/artifacts/models/helmet_detector/combined_yolov8n_v1/best.pt",
+      "bytes": 6219178,
+      "sha256": "babdd43eeffa74d19e0d8c085d4c19a0e42f63d10bd5566cec43fe37160d37ba"
+    },
+    {
       "dest": "{CLIP_CACHE}/ViT-B-32.pt",
       "repo_path": "weights/clip/ViT-B-32.pt",
       "bytes": 353976522,

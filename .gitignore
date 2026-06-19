@@ -1,4 +1,5 @@
 .venv/
+.venv-*/
 __pycache__/
 .pytest_cache/
 *.pyc
@@ -12,9 +13,12 @@ htmlcov/
 # Generated worktrees and local datasets
 artifacts/
 data/
+datasets/
 annotated/
 tmp/
 downloads/
+out_*/
+runs/
 
 # Local media and videos
 *.mp4

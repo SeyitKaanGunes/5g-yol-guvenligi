@@ -28,6 +28,7 @@ from pipeline.runtime.components import (
     DetectorModel,
     FaceAnchorModel,
     FaceOrientationResult,
+    HelmetDetectorModel,
     MediaPipeFaceFatigueModel,
     FaceAnchorResult,
     LocalSmokingDetectorModel,
@@ -38,6 +39,8 @@ from pipeline.runtime.components import (
     OCRResult,
     PoseEstimatorModel,
     PosePerson,
+    SeatbeltClassificationResult,
+    SeatbeltClassifierModel,
     SixDRepNetFaceOrientationModel,
     YoloWorldCabinObjectModel,
 )
@@ -139,6 +142,8 @@ class RuntimeModelBundle:
     ocr_model: Any
     pose_estimator: Any = None
     pose_cig_detector: Any = None
+    seatbelt_classifier: Any = None
+    helmet_detector: Any = None
 
 
 class RuntimeModelCache:
@@ -267,6 +272,8 @@ def _build_runtime_model_bundle(config: dict[str, Any], project_root: Path, sign
     fatigue_config = config["fatigue"]
     phone_config = config["phone_detector"]
     smoking_config = config["smoking_detector"]
+    seatbelt_config = config.get("seatbelt_classifier") or {}
+    helmet_config = config.get("helmet_detector") or {}
     cabin_object_config = config["cabin_object_detector"]
     ocr_config = config["ocr_consensus"]
 
@@ -355,6 +362,8 @@ def _build_runtime_model_bundle(config: dict[str, Any], project_root: Path, sign
         ),
         pose_estimator=_build_pose_estimator(config, project_root),
         pose_cig_detector=_build_pose_cig_detector(config, smoking_config, project_root, smoking_model_path),
+        seatbelt_classifier=_build_seatbelt_classifier(config, project_root),
+        helmet_detector=_build_helmet_detector(config, project_root),
     )
 
 
@@ -390,6 +399,52 @@ def _build_pose_cig_detector(config: dict[str, Any], smoking_config: dict[str, A
     )
 
 
+def _build_seatbelt_classifier(config: dict[str, Any], project_root: Path) -> Any:
+    seatbelt_config = config.get("seatbelt_classifier") or {}
+    if not seatbelt_config.get("enabled", False):
+        return None
+    model_path = _resolve_runtime_path(project_root, seatbelt_config["model_path"])
+    if not model_path.exists():
+        msg = f"Seatbelt classifier modeli bulunamadi: {model_path}"
+        raise ModelArtifactError(msg)
+    return SeatbeltClassifierModel(
+        model_path=model_path,
+        score_threshold=float(seatbelt_config.get("score_threshold", 0.55)),
+        image_size=int(seatbelt_config.get("image_size", 224)),
+        present_class_names=[
+            str(name)
+            for name in seatbelt_config.get("present_class_names", ["seatbelt", "seat_belt"])
+        ],
+        absent_class_names=[
+            str(name)
+            for name in seatbelt_config.get("absent_class_names", ["no_seatbelt", "noseatbelt", "no-seatbelt"])
+        ],
+    )
+
+
+def _build_helmet_detector(config: dict[str, Any], project_root: Path) -> Any:
+    helmet_config = config.get("helmet_detector") or {}
+    if not helmet_config.get("enabled", False):
+        return None
+    model_path = _resolve_runtime_path(project_root, helmet_config["model_path"])
+    if not model_path.exists():
+        msg = f"Helmet detector modeli bulunamadi: {model_path}"
+        raise ModelArtifactError(msg)
+    return HelmetDetectorModel(
+        model_path=model_path,
+        score_threshold=float(helmet_config.get("score_threshold", 0.35)),
+        image_size=int(helmet_config.get("image_size", 640)),
+        present_class_names=[
+            str(name)
+            for name in helmet_config.get("present_class_names", ["helmet"])
+        ],
+        absent_class_names=[
+            str(name)
+            for name in helmet_config.get("absent_class_names", ["no_helmet", "no helmet"])
+        ],
+    )
+
+
 class OfflinePipeline:
     def __init__(
         self,
@@ -402,6 +457,8 @@ class OfflinePipeline:
         ocr_model,  # noqa: ANN001
         qod_scorer: QodScorer,
         model_version: str,
+        seatbelt_classifier=None,  # noqa: ANN001
+        helmet_detector=None,  # noqa: ANN001
         face_orientation_model=None,  # noqa: ANN001
         fatigue_model=None,  # noqa: ANN001
         pose_estimator=None,  # noqa: ANN001
@@ -459,6 +516,19 @@ class OfflinePipeline:
         smoking_required_hits: int = 2,
         smoking_window_frames: int = 3,
         smoking_roi_hold_frames: int = 2,
+        seatbelt_score_threshold: float = 0.55,
+        seatbelt_required_hits: int = 2,
+        seatbelt_window_frames: int = 4,
+        seatbelt_run_interval_frames: int = 4,
+        seatbelt_roi_expand_ratio: float = 0.08,
+        seatbelt_torso_top_ratio: float = 0.18,
+        seatbelt_torso_bottom_ratio: float = 0.92,
+        seatbelt_vehicle_class_names: set[str] | None = None,
+        helmet_score_threshold: float = 0.35,
+        helmet_required_hits: int = 2,
+        helmet_window_frames: int = 5,
+        helmet_run_interval_frames: int = 3,
+        helmet_vehicle_class_names: set[str] | None = None,
         face_orientation_interval_frames: int = 6,
         face_orientation_promotion_interval_frames: int = 2,
         fatigue_interval_frames: int = 3,
@@ -526,6 +596,8 @@ class OfflinePipeline:
         self.phone_detector = phone_detector
         self.smoking_detector = smoking_detector
         self.cabin_object_detector = cabin_object_detector
+        self.seatbelt_classifier = seatbelt_classifier
+        self.helmet_detector = helmet_detector
         self.face_orientation_model = face_orientation_model
         self.fatigue_model = fatigue_model
         self.pose_estimator = pose_estimator
@@ -611,6 +683,30 @@ class OfflinePipeline:
         self.smoking_required_hits = max(1, int(smoking_required_hits))
         self.smoking_window_frames = max(1, int(smoking_window_frames))
         self.smoking_roi_hold_frames = max(0, int(smoking_roi_hold_frames))
+        self.seatbelt_enabled = seatbelt_classifier is not None
+        self.seatbelt_score_threshold = float(seatbelt_score_threshold)
+        self.seatbelt_required_hits = max(1, int(seatbelt_required_hits))
+        self.seatbelt_window_frames = max(1, int(seatbelt_window_frames))
+        self.seatbelt_run_interval_frames = max(1, int(seatbelt_run_interval_frames))
+        self.seatbelt_roi_expand_ratio = max(0.0, float(seatbelt_roi_expand_ratio))
+        self.seatbelt_torso_top_ratio = min(0.95, max(0.0, float(seatbelt_torso_top_ratio)))
+        self.seatbelt_torso_bottom_ratio = min(
+            1.0,
+            max(self.seatbelt_torso_top_ratio + 0.01, float(seatbelt_torso_bottom_ratio)),
+        )
+        self.seatbelt_vehicle_class_names = {
+            str(name).strip().lower()
+            for name in (seatbelt_vehicle_class_names or {"vehicle", "car", "truck", "bus"})
+        }
+        self.helmet_enabled = helmet_detector is not None
+        self.helmet_score_threshold = float(helmet_score_threshold)
+        self.helmet_required_hits = max(1, int(helmet_required_hits))
+        self.helmet_window_frames = max(1, int(helmet_window_frames))
+        self.helmet_run_interval_frames = max(1, int(helmet_run_interval_frames))
+        self.helmet_vehicle_class_names = {
+            str(name).strip().lower()
+            for name in (helmet_vehicle_class_names or {"motorcycle"})
+        }
         self.face_orientation_interval_frames = max(1, int(face_orientation_interval_frames))
         self.face_orientation_promotion_interval_frames = max(1, int(face_orientation_promotion_interval_frames))
         self.fatigue_interval_frames = max(1, int(fatigue_interval_frames))
@@ -731,6 +827,10 @@ class OfflinePipeline:
         self.pose_debug_metrics: list[dict] = []
         self.smoking_history: dict[str, deque[bool]] = {}
         self.smoking_pose_history: dict[str, deque[bool]] = {}
+        self.seatbelt_history: dict[str, deque[str]] = {}
+        self.seatbelt_cache: dict[str, SeatbeltClassificationResult] = {}
+        self.helmet_history: dict[str, deque[str]] = {}
+        self.helmet_cache: dict[str, list[ObjectDetectionResult]] = {}
         # Tracks that have shown a confirmed phone/cigarette behavior at any
         # point: once latched, dangerous_driving is suppressed for the track so
         # an object-distraction video is not also reported as dangerous on the
@@ -847,6 +947,7 @@ class OfflinePipeline:
             age=track.age,
             miss_count=track.miss_count,
             vehicle_conf=track.vehicle_conf,
+            vehicle_label=track.vehicle_label,
             area_ratio=track.area_ratio,
             total_displacement_px=track.total_displacement_px,
             motion_score=track.motion_score,
@@ -1334,6 +1435,10 @@ class OfflinePipeline:
         phone_history = self.phone_history.get(track_id)
         if phone_history is not None:
             phone_history.clear()
+        seatbelt_history = self.seatbelt_history.get(track_id)
+        if seatbelt_history is not None:
+            seatbelt_history.clear()
+        self.seatbelt_cache.pop(track_id, None)
         self.face_orientation_cache.pop(track_id, None)
         self.face_orientation_history.pop(track_id, None)
         self._attention_since.pop(track_id, None)
@@ -1355,6 +1460,10 @@ class OfflinePipeline:
         smoking_pose_history = self.smoking_pose_history.get(track_id)
         if smoking_pose_history is not None:
             smoking_pose_history.clear()
+        helmet_history = self.helmet_history.get(track_id)
+        if helmet_history is not None:
+            helmet_history.clear()
+        self.helmet_cache.pop(track_id, None)
         anchor_state = self.anchor_state.get(track_id)
         if anchor_state is not None:
             anchor_state.smoking_roi_bbox = None
@@ -2240,6 +2349,158 @@ class OfflinePipeline:
             return None
         return BoundingBox(x_min=x_min, y_min=y_min, x_max=x_max, y_max=y_max)
 
+    def _seatbelt_torso_roi(
+        self,
+        driver_roi_bbox: BoundingBox | None,
+        face_anchor_bbox: BoundingBox | None,
+        vehicle_bbox: BoundingBox | None,
+        frame_shape: tuple[int, int, int] | tuple[int, int],
+    ) -> BoundingBox | None:
+        if driver_roi_bbox is None or vehicle_bbox is None:
+            return None
+        frame_width = int(frame_shape[1])
+        frame_height = int(frame_shape[0])
+        roi_width = driver_roi_bbox.x_max - driver_roi_bbox.x_min
+        roi_height = driver_roi_bbox.y_max - driver_roi_bbox.y_min
+        if roi_width <= 0 or roi_height <= 0:
+            return None
+        expand_x = int(round(roi_width * self.seatbelt_roi_expand_ratio))
+        expand_y = int(round(roi_height * self.seatbelt_roi_expand_ratio))
+        x_min = max(vehicle_bbox.x_min, driver_roi_bbox.x_min - expand_x)
+        x_max = min(vehicle_bbox.x_max, driver_roi_bbox.x_max + expand_x)
+        if face_anchor_bbox is not None:
+            face_height = max(1, face_anchor_bbox.y_max - face_anchor_bbox.y_min)
+            y_min = max(driver_roi_bbox.y_min, int(face_anchor_bbox.y_max - (0.08 * face_height)))
+        else:
+            y_min = driver_roi_bbox.y_min + int(round(roi_height * self.seatbelt_torso_top_ratio))
+        y_max = driver_roi_bbox.y_min + int(round(roi_height * self.seatbelt_torso_bottom_ratio))
+        y_min = max(vehicle_bbox.y_min, y_min - expand_y)
+        y_max = min(vehicle_bbox.y_max, y_max + expand_y)
+        x_min = max(0, min(frame_width, x_min))
+        x_max = max(0, min(frame_width, x_max))
+        y_min = max(0, min(frame_height, y_min))
+        y_max = max(0, min(frame_height, y_max))
+        if x_max - x_min < 12 or y_max - y_min < 12:
+            return None
+        return BoundingBox(x_min=x_min, y_min=y_min, x_max=x_max, y_max=y_max)
+
+    def _predict_seatbelt(
+        self,
+        frame: np.ndarray,
+        roi_bbox: BoundingBox | None,
+    ) -> SeatbeltClassificationResult | None:
+        if self.seatbelt_classifier is None or roi_bbox is None:
+            return None
+        try:
+            return self.seatbelt_classifier.predict_roi(frame, roi_bbox)
+        except Exception:  # noqa: BLE001 - support classifier must not crash core inference
+            return None
+
+    def _seatbelt_label_from_history(self, track_id: str) -> str:
+        history = self.seatbelt_history.get(track_id)
+        if not history:
+            return "seatbelt:unknown"
+        present_hits = sum(1 for label in history if label == "seatbelt:present")
+        absent_hits = sum(1 for label in history if label == "seatbelt:absent")
+        if present_hits < self.seatbelt_required_hits and absent_hits < self.seatbelt_required_hits:
+            return "seatbelt:unknown"
+        if absent_hits > present_hits:
+            return "seatbelt:absent"
+        if present_hits > absent_hits:
+            return "seatbelt:present"
+        current_label = history[-1]
+        return current_label if current_label in {"seatbelt:present", "seatbelt:absent"} else "seatbelt:unknown"
+
+    def _update_seatbelt_evidence(
+        self,
+        track_id: str,
+        result: SeatbeltClassificationResult | None,
+        *,
+        update_history: bool = True,
+    ) -> tuple[str, list[ObjectDetectionResult], list[SupportingObjectRecord], float]:
+        current_label = "seatbelt:unknown" if result is None else result.label
+        if current_label not in {"seatbelt:present", "seatbelt:absent"}:
+            current_label = "seatbelt:unknown"
+        if result is not None and result.confidence < self.seatbelt_score_threshold:
+            current_label = "seatbelt:unknown"
+        if update_history:
+            history = self.seatbelt_history.setdefault(track_id, deque(maxlen=self.seatbelt_window_frames))
+            history.append(current_label)
+        smoothed_label = self._seatbelt_label_from_history(track_id)
+        confidence = float(result.confidence) if result is not None else 0.0
+        if result is None:
+            return smoothed_label, [], [], confidence
+        object_result = ObjectDetectionResult(
+            label=smoothed_label,
+            confidence=confidence,
+            bbox=result.bbox,
+        )
+        record = SupportingObjectRecord(label=smoothed_label, confidence=confidence, bbox=result.bbox)
+        return smoothed_label, [object_result], [record], confidence
+
+    @staticmethod
+    def _normalized_vehicle_label(track: Track) -> str:
+        return str(getattr(track, "vehicle_label", "vehicle") or "vehicle").strip().lower()
+
+    def _is_seatbelt_vehicle(self, track: Track) -> bool:
+        return self._normalized_vehicle_label(track) in self.seatbelt_vehicle_class_names
+
+    def _is_helmet_vehicle(self, track: Track) -> bool:
+        return self._normalized_vehicle_label(track) in self.helmet_vehicle_class_names
+
+    def _predict_helmet(
+        self,
+        frame: np.ndarray,
+        vehicle_bbox: BoundingBox | None,
+    ) -> list[ObjectDetectionResult]:
+        if self.helmet_detector is None or vehicle_bbox is None:
+            return []
+        try:
+            return self.helmet_detector.predict_vehicle(frame, vehicle_bbox)
+        except Exception:  # noqa: BLE001 - support detector must not crash core inference
+            return []
+
+    def _helmet_label_from_detections(self, detections: list[ObjectDetectionResult]) -> str:
+        if any(box.label == "helmet:absent" and box.confidence >= self.helmet_score_threshold for box in detections):
+            return "helmet:absent"
+        if any(box.label == "helmet:present" and box.confidence >= self.helmet_score_threshold for box in detections):
+            return "helmet:present"
+        return "helmet:unknown"
+
+    def _helmet_label_from_history(self, track_id: str) -> str:
+        history = self.helmet_history.get(track_id)
+        if not history:
+            return "helmet:unknown"
+        present_hits = sum(1 for label in history if label == "helmet:present")
+        absent_hits = sum(1 for label in history if label == "helmet:absent")
+        if present_hits < self.helmet_required_hits and absent_hits < self.helmet_required_hits:
+            return "helmet:unknown"
+        if absent_hits > present_hits:
+            return "helmet:absent"
+        if present_hits > absent_hits:
+            return "helmet:present"
+        current_label = history[-1]
+        return current_label if current_label in {"helmet:present", "helmet:absent"} else "helmet:unknown"
+
+    def _update_helmet_evidence(
+        self,
+        track_id: str,
+        detections: list[ObjectDetectionResult],
+        *,
+        update_history: bool = True,
+    ) -> tuple[str, list[ObjectDetectionResult], list[SupportingObjectRecord], float]:
+        current_label = self._helmet_label_from_detections(detections)
+        if update_history:
+            history = self.helmet_history.setdefault(track_id, deque(maxlen=self.helmet_window_frames))
+            history.append(current_label)
+        smoothed_label = self._helmet_label_from_history(track_id)
+        confidence = max((box.confidence for box in detections), default=0.0)
+        records = [
+            SupportingObjectRecord(label=box.label, confidence=box.confidence, bbox=box.bbox)
+            for box in detections
+        ]
+        return smoothed_label, list(detections), records, confidence
+
     def _smoking_search_roi(
         self,
         track_id: str,
@@ -2336,6 +2597,10 @@ class OfflinePipeline:
         direct_cigarette: bool,
         inactive_present: bool,
         weaving_result: MotionWeavingResult | None = None,
+        seatbelt_label: str | None = None,
+        seatbelt_confidence: float | None = None,
+        helmet_label: str | None = None,
+        helmet_confidence: float | None = None,
     ) -> list[str]:
         tags = [f"behavior:{behavior_label}"]
         tags.extend(driver_anchor_tags)
@@ -2374,6 +2639,28 @@ class OfflinePipeline:
             tags.append("direct_cell_phone")
         if direct_cigarette:
             tags.append("direct_cigarette")
+        if seatbelt_label is not None:
+            if seatbelt_confidence is not None and float(seatbelt_confidence) > 0.0:
+                tags.append("seatbelt_classifier")
+            if (
+                seatbelt_label in {"seatbelt:present", "seatbelt:absent"}
+                and seatbelt_confidence is not None
+                and float(seatbelt_confidence) >= self.seatbelt_score_threshold
+            ):
+                tags.append(f"{seatbelt_label}/confident")
+            else:
+                tags.append(seatbelt_label)
+        if helmet_label is not None:
+            if helmet_confidence is not None and float(helmet_confidence) > 0.0:
+                tags.append("helmet_detector")
+            if (
+                helmet_label in {"helmet:present", "helmet:absent"}
+                and helmet_confidence is not None
+                and float(helmet_confidence) >= self.helmet_score_threshold
+            ):
+                tags.append(f"{helmet_label}/confident")
+            else:
+                tags.append(helmet_label)
         if inactive_present:
             tags.append("inactive_background_vehicle")
         if qod_reason != "none":
@@ -2411,6 +2698,8 @@ class OfflinePipeline:
         supporting_objects: list[ObjectDetectionResult],
         also_smoking: bool = False,
         weaving_result: MotionWeavingResult | None = None,
+        seatbelt_label: str | None = None,
+        helmet_label: str | None = None,
     ) -> list[str]:
         labels: list[str] = []
         cabin_labels = sorted({obj.label for obj in supporting_objects if obj.label.startswith("cabin:")})
@@ -2440,6 +2729,10 @@ class OfflinePipeline:
             labels.append("driver_attention_off_center")
         if fatigue_risk:
             labels.append("driver_eye_fatigue_risk")
+        if seatbelt_label in {"seatbelt:present", "seatbelt:absent", "seatbelt:unknown"}:
+            labels.append(seatbelt_label)
+        if helmet_label in {"helmet:present", "helmet:absent", "helmet:unknown"}:
+            labels.append(helmet_label)
         # dangerous_driving is the residual reckless-motion category. Cabin
         # objects, face direction and fatigue remain support labels, but they do
         # not promote a clip to dangerous_driving without a weaving/motion cue.
@@ -2481,7 +2774,10 @@ class OfflinePipeline:
         interesting_track_ids = {
             track_id
             for track_id, event in frame_events.items()
-            if event.qod_state == "active" or event.behavior_label != "normal"
+            if event.qod_state == "active"
+            or event.behavior_label != "normal"
+            or any(label.startswith("seatbelt:") for label in event.derived_labels)
+            or any(label.startswith("helmet:") for label in event.derived_labels)
         }
         plate_color = (0, 165, 255)
         driver_roi_color = (255, 255, 0)
@@ -2498,6 +2794,12 @@ class OfflinePipeline:
         support_colors = {
             "cell phone": (255, 0, 255),
             "cigarette": (0, 0, 255),
+            "seatbelt:present": (60, 220, 60),
+            "seatbelt:absent": (0, 0, 255),
+            "seatbelt:unknown": (160, 160, 160),
+            "helmet:present": (60, 220, 60),
+            "helmet:absent": (0, 0, 255),
+            "helmet:unknown": (160, 160, 160),
         }
         text_color = (255, 255, 255)
         # Overlay sizes scale with resolution so the look is consistent after
@@ -2558,6 +2860,12 @@ class OfflinePipeline:
                     if label in ("phone_call", "smoking", "dangerous_driving")
                 ]
                 behavior_text = "+".join(violations) if violations else event.behavior_label
+                seatbelt_text = next((label for label in event.derived_labels if label.startswith("seatbelt:")), None)
+                if seatbelt_text is not None:
+                    behavior_text = f"{behavior_text} {seatbelt_text.replace('seatbelt:', 'belt:')}"
+                helmet_text = next((label for label in event.derived_labels if label.startswith("helmet:")), None)
+                if helmet_text is not None:
+                    behavior_text = f"{behavior_text} {helmet_text.replace('helmet:', 'helmet:')}"
                 vehicle_text = f"{vehicle_text} {behavior_text}:{event.behavior_conf:.2f}"
             cv2.putText(
                 annotated,
@@ -2860,6 +3168,10 @@ class OfflinePipeline:
         cabin_cache_ttl_ms = int(round(self.cabin_cache_ttl_seconds * 1000.0))
         self.phone_history = {}
         self.smoking_history = {}
+        self.seatbelt_history = {}
+        self.seatbelt_cache = {}
+        self.helmet_history = {}
+        self.helmet_cache = {}
         self._object_behavior_tracks = set()
         self._dangerous_since = {}
         self._attention_since = {}
@@ -3116,6 +3428,82 @@ class OfflinePipeline:
                 if strong_phone_pose:
                     strong_phone = True
                     phone_conf_pre = max(phone_conf_pre, self.phone_confidence_threshold)
+                seatbelt_label_pre: str | None = None
+                seatbelt_boxes_pre: list[ObjectDetectionResult] = []
+                seatbelt_supporting_pre: list[SupportingObjectRecord] = []
+                seatbelt_conf_pre = 0.0
+                if self.seatbelt_enabled and self._is_seatbelt_vehicle(track):
+                    if anchor_valid and source_driver_roi_bbox is not None and source_vehicle_bbox is not None:
+                        run_seatbelt = self._should_run_support_signal(
+                            track_id=track_id,
+                            sample_count=sample_count,
+                            normal_interval=self.seatbelt_run_interval_frames,
+                            promoted_interval=self.seatbelt_run_interval_frames,
+                            new_track_boost_frames=new_track_boost_frames,
+                        )
+                        if run_seatbelt:
+                            seatbelt_roi = self._seatbelt_torso_roi(
+                                driver_roi_bbox=source_driver_roi_bbox,
+                                face_anchor_bbox=source_face_anchor_bbox,
+                                vehicle_bbox=source_vehicle_bbox,
+                                frame_shape=source_frame.shape,
+                            )
+                            seatbelt_result = self._predict_seatbelt(source_frame, seatbelt_roi)
+                            if seatbelt_result is not None:
+                                self.seatbelt_cache[track_id] = seatbelt_result
+                            else:
+                                self.seatbelt_cache.pop(track_id, None)
+                            (
+                                seatbelt_label_pre,
+                                seatbelt_boxes_pre,
+                                seatbelt_supporting_pre,
+                                seatbelt_conf_pre,
+                            ) = self._update_seatbelt_evidence(track_id, seatbelt_result, update_history=True)
+                        else:
+                            cached_seatbelt = self.seatbelt_cache.get(track_id)
+                            (
+                                seatbelt_label_pre,
+                                seatbelt_boxes_pre,
+                                seatbelt_supporting_pre,
+                                seatbelt_conf_pre,
+                            ) = self._update_seatbelt_evidence(track_id, cached_seatbelt, update_history=False)
+                    else:
+                        seatbelt_label_pre = "seatbelt:unknown"
+                helmet_label_pre: str | None = None
+                helmet_boxes_pre: list[ObjectDetectionResult] = []
+                helmet_supporting_pre: list[SupportingObjectRecord] = []
+                helmet_conf_pre = 0.0
+                if self.helmet_enabled and self._is_helmet_vehicle(track):
+                    if source_vehicle_bbox is not None:
+                        run_helmet = self._should_run_support_signal(
+                            track_id=track_id,
+                            sample_count=sample_count,
+                            normal_interval=self.helmet_run_interval_frames,
+                            promoted_interval=self.helmet_run_interval_frames,
+                            new_track_boost_frames=new_track_boost_frames,
+                        )
+                        if run_helmet:
+                            helmet_detections = self._predict_helmet(source_frame, source_vehicle_bbox)
+                            if helmet_detections:
+                                self.helmet_cache[track_id] = helmet_detections
+                            else:
+                                self.helmet_cache.pop(track_id, None)
+                            (
+                                helmet_label_pre,
+                                helmet_boxes_pre,
+                                helmet_supporting_pre,
+                                helmet_conf_pre,
+                            ) = self._update_helmet_evidence(track_id, helmet_detections, update_history=True)
+                        else:
+                            cached_helmet = self.helmet_cache.get(track_id, [])
+                            (
+                                helmet_label_pre,
+                                helmet_boxes_pre,
+                                helmet_supporting_pre,
+                                helmet_conf_pre,
+                            ) = self._update_helmet_evidence(track_id, cached_helmet, update_history=False)
+                    else:
+                        helmet_label_pre = "helmet:unknown"
                 plate_state = self._plate_state(track_id)
                 should_run_plate = source_vehicle_bbox is not None and self._should_run_plate_detector(
                     track_id=track_id,
@@ -3275,6 +3663,14 @@ class OfflinePipeline:
                         "pose_mouth_roi": pose_draw_mouth_roi,
                         "cabin_boxes_pre": cabin_boxes_pre,
                         "cabin_supporting_pre": cabin_supporting_pre,
+                        "seatbelt_label_pre": seatbelt_label_pre,
+                        "seatbelt_boxes_pre": seatbelt_boxes_pre,
+                        "seatbelt_supporting_pre": seatbelt_supporting_pre,
+                        "seatbelt_conf_pre": seatbelt_conf_pre,
+                        "helmet_label_pre": helmet_label_pre,
+                        "helmet_boxes_pre": helmet_boxes_pre,
+                        "helmet_supporting_pre": helmet_supporting_pre,
+                        "helmet_conf_pre": helmet_conf_pre,
                         "smoking_search_roi": smoking_search_roi,
                         "source_vehicle_bbox": source_vehicle_bbox,
                         "plate_bbox_pre": plate_bbox_pre,
@@ -3339,6 +3735,14 @@ class OfflinePipeline:
                 smoking_supporting_post = analysis["smoking_supporting_pre"]
                 cabin_boxes_post = analysis["cabin_boxes_pre"]
                 cabin_supporting_post = analysis["cabin_supporting_pre"]
+                seatbelt_label_post = analysis["seatbelt_label_pre"]
+                seatbelt_boxes_post = analysis["seatbelt_boxes_pre"]
+                seatbelt_supporting_post = analysis["seatbelt_supporting_pre"]
+                seatbelt_conf_post = analysis["seatbelt_conf_pre"]
+                helmet_label_post = analysis["helmet_label_pre"]
+                helmet_boxes_post = analysis["helmet_boxes_pre"]
+                helmet_supporting_post = analysis["helmet_supporting_pre"]
+                helmet_conf_post = analysis["helmet_conf_pre"]
                 ocr_post = analysis["ocr_pre"]
                 final_plate_bbox = analysis["plate_bbox_pre"]
                 final_plate_conf = analysis["plate_conf_pre"]
@@ -3421,6 +3825,10 @@ class OfflinePipeline:
                     any(box.label == "cigarette" for box in smoking_boxes_post),
                     bool(selection.inactive_tracks),
                     weaving_result=weaving_result,
+                    seatbelt_label=seatbelt_label_post,
+                    seatbelt_confidence=seatbelt_conf_post,
+                    helmet_label=helmet_label_post,
+                    helmet_confidence=helmet_conf_post,
                 )
                 derived_labels = self._build_derived_labels(
                     behavior_label=behavior_post.label,
@@ -3428,9 +3836,17 @@ class OfflinePipeline:
                     attention_off_center=attention_off_center,
                     fatigue_metrics=fatigue_metrics,
                     kinematic_metrics=kinematic_metrics,
-                    supporting_objects=list(phone_boxes_post) + list(smoking_boxes_post) + list(cabin_boxes_post),
+                    supporting_objects=(
+                        list(phone_boxes_post)
+                        + list(smoking_boxes_post)
+                        + list(cabin_boxes_post)
+                        + list(seatbelt_boxes_post)
+                        + list(helmet_boxes_post)
+                    ),
                     also_smoking=also_smoking,
                     weaving_result=weaving_result,
+                    seatbelt_label=seatbelt_label_post,
+                    helmet_label=helmet_label_post,
                 )
                 # Latch the track once a phone/cigarette behavior is confirmed,
                 # then keep dangerous_driving suppressed for it: an object-
@@ -3475,14 +3891,26 @@ class OfflinePipeline:
                     ocr_conf_pre_qod=analysis["ocr_pre"].confidence,
                     behavior_label_pre_qod=analysis["behavior_result_pre"].label,
                     behavior_conf_pre_qod=analysis["behavior_result_pre"].confidence,
-                    supporting_objects_pre_qod=list(analysis["phone_supporting_pre"]) + list(analysis["smoking_supporting_pre"]) + list(analysis["cabin_supporting_pre"]),
+                    supporting_objects_pre_qod=(
+                        list(analysis["phone_supporting_pre"])
+                        + list(analysis["smoking_supporting_pre"])
+                        + list(analysis["cabin_supporting_pre"])
+                        + list(analysis["seatbelt_supporting_pre"])
+                        + list(analysis["helmet_supporting_pre"])
+                    ),
                     qod_trigger_reason=decision.reason,
                     qod_requested_at_ms=qod_requested_at_ms,
                     ocr_text_post_qod=ocr_post.text,
                     ocr_conf_post_qod=ocr_post.confidence,
                     behavior_label_post_qod=behavior_post.label,
                     behavior_conf_post_qod=behavior_post.confidence,
-                    supporting_objects_post_qod=phone_supporting_post + smoking_supporting_post + cabin_supporting_post,
+                    supporting_objects_post_qod=(
+                        phone_supporting_post
+                        + smoking_supporting_post
+                        + cabin_supporting_post
+                        + seatbelt_supporting_post
+                        + helmet_supporting_post
+                    ),
                     derived_labels=derived_labels,
                     explanation_tags=explanation_tags,
                 )
@@ -3516,7 +3944,13 @@ class OfflinePipeline:
                     kinematics_by_track[track.track_id] = kinematic_metrics
                 if final_plate_conf is not None:
                     plate_conf_by_track[track.track_id] = float(final_plate_conf)
-                combined_supporting = list(phone_boxes_post) + list(smoking_boxes_post) + list(cabin_boxes_post)
+                combined_supporting = (
+                    list(phone_boxes_post)
+                    + list(smoking_boxes_post)
+                    + list(cabin_boxes_post)
+                    + list(seatbelt_boxes_post)
+                    + list(helmet_boxes_post)
+                )
                 if combined_supporting:
                     supporting_objects_by_track[track.track_id] = combined_supporting
                 explanation_tags_by_track[track.track_id] = explanation_tags
@@ -3613,6 +4047,8 @@ def run_offline_pipeline(
     plate_schedule_config = config["plate_schedule"]
     phone_config = config["phone_detector"]
     smoking_config = config["smoking_detector"]
+    seatbelt_config = config.get("seatbelt_classifier") or {}
+    helmet_config = config.get("helmet_detector") or {}
     cabin_object_config = config["cabin_object_detector"]
     ocr_config = config["ocr_consensus"]
     tracker_config = config["tracker"]
@@ -3631,6 +4067,8 @@ def run_offline_pipeline(
         phone_detector=bundle.phone_detector,
         smoking_detector=bundle.smoking_detector,
         cabin_object_detector=bundle.cabin_object_detector,
+        seatbelt_classifier=bundle.seatbelt_classifier,
+        helmet_detector=bundle.helmet_detector,
         face_orientation_model=bundle.face_orientation_model,
         fatigue_model=bundle.fatigue_model,
         pose_estimator=bundle.pose_estimator,
@@ -3694,6 +4132,25 @@ def run_offline_pipeline(
         smoking_required_hits=int(smoking_config.get("required_hits", 1)),
         smoking_window_frames=int(smoking_config.get("window_frames", 1)),
         smoking_roi_hold_frames=int(smoking_config.get("roi_hold_frames", 0)),
+        seatbelt_score_threshold=float(seatbelt_config.get("score_threshold", 0.55)),
+        seatbelt_required_hits=int(seatbelt_config.get("required_hits", 2)),
+        seatbelt_window_frames=int(seatbelt_config.get("window_frames", 4)),
+        seatbelt_run_interval_frames=int(seatbelt_config.get("run_interval_frames", 4)),
+        seatbelt_roi_expand_ratio=float(seatbelt_config.get("roi_expand_ratio", 0.08)),
+        seatbelt_torso_top_ratio=float(seatbelt_config.get("torso_top_ratio", 0.18)),
+        seatbelt_torso_bottom_ratio=float(seatbelt_config.get("torso_bottom_ratio", 0.92)),
+        seatbelt_vehicle_class_names={
+            str(name)
+            for name in seatbelt_config.get("vehicle_class_names", ["vehicle", "car", "truck", "bus"])
+        },
+        helmet_score_threshold=float(helmet_config.get("score_threshold", 0.35)),
+        helmet_required_hits=int(helmet_config.get("required_hits", 2)),
+        helmet_window_frames=int(helmet_config.get("window_frames", 5)),
+        helmet_run_interval_frames=int(helmet_config.get("run_interval_frames", 3)),
+        helmet_vehicle_class_names={
+            str(name)
+            for name in helmet_config.get("vehicle_class_names", ["motorcycle"])
+        },
         face_orientation_interval_frames=int(supporting_schedule_config["face_orientation_interval_frames"]),
         face_orientation_promotion_interval_frames=int(supporting_schedule_config["face_orientation_promotion_interval_frames"]),
         fatigue_interval_frames=int(supporting_schedule_config["fatigue_interval_frames"]),

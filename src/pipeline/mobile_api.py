@@ -916,6 +916,8 @@ def _model_pipeline(config: dict[str, Any], root: Path) -> list[dict[str, Any]]:
         ("OCR", "PaddleOCR PP-OCRv5 ONNX", config.get("ocr_consensus", {}).get("rec_model_path")),
         ("Telefon", "YOLO26m", config.get("phone_detector", {}).get("model_path")),
         ("Sigara", "fine-tuned YOLOv8s local", config.get("smoking_detector", {}).get("model_path")),
+        ("Emniyet kemeri", "local YOLOv8n-cls", config.get("seatbelt_classifier", {}).get("model_path")),
+        ("Kask", "local YOLOv8n detector", config.get("helmet_detector", {}).get("model_path")),
         ("Sürücü yüz ankrajı", "InsightFace/SCRFD", config.get("driver_anchor", {}).get("model_path")),
         ("Yorgunluk", "MediaPipe Face Landmarker", config.get("fatigue", {}).get("model_path")),
         ("Araç içi", "YOLO-World cabin prompts", config.get("cabin_object_detector", {}).get("model_path")),

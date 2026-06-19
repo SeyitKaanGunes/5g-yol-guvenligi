@@ -27,6 +27,7 @@ from pipeline.schemas import BoundingBox
 class DetectionResult:
     vehicle_bbox: BoundingBox
     vehicle_conf: float
+    vehicle_label: str = "vehicle"
     plate_bbox: BoundingBox | None = None
     plate_conf: float | None = None
 
@@ -49,6 +50,14 @@ class ObjectDetectionResult:
     label: str
     confidence: float
     bbox: BoundingBox
+
+
+@dataclass(slots=True)
+class SeatbeltClassificationResult:
+    label: str
+    confidence: float
+    bbox: BoundingBox
+    scores: dict[str, float]
 
 
 @dataclass(slots=True)
@@ -250,7 +259,11 @@ class DetectorModel:
     def predict(self, frame) -> list[DetectionResult]:  # noqa: ANN001
         detections = self.model.predict(frame)
         return [
-            DetectionResult(vehicle_bbox=detection.bbox, vehicle_conf=detection.confidence)
+            DetectionResult(
+                vehicle_bbox=detection.bbox,
+                vehicle_conf=detection.confidence,
+                vehicle_label=detection.label,
+            )
             for detection in detections
         ]
 
@@ -345,6 +358,157 @@ class PhoneDetectorModel:
                 )
             )
         return results
+
+
+class HelmetDetectorModel:
+    def __init__(
+        self,
+        model_path: str | Path,
+        score_threshold: float,
+        *,
+        image_size: int = 640,
+        present_class_names: list[str] | tuple[str, ...] | None = None,
+        absent_class_names: list[str] | tuple[str, ...] | None = None,
+    ) -> None:
+        if not Path(model_path).exists():
+            msg = f"Helmet detector modeli bulunamadi: {model_path}"
+            raise ModelArtifactError(msg)
+        self.model = YoloDetectorModel(model_path, score_threshold, class_names=None, image_size=image_size)
+        self.present_class_names = {
+            self._normalize_class_name(name)
+            for name in (present_class_names or ("helmet",))
+        }
+        self.absent_class_names = {
+            self._normalize_class_name(name)
+            for name in (absent_class_names or ("no_helmet", "no helmet"))
+        }
+
+    @staticmethod
+    def _normalize_class_name(name: str) -> str:
+        return str(name).strip().lower().replace("-", "_").replace(" ", "_")
+
+    def _canonical_label(self, raw_label: str) -> str | None:
+        normalized = self._normalize_class_name(raw_label)
+        if normalized in self.present_class_names:
+            return "helmet:present"
+        if normalized in self.absent_class_names:
+            return "helmet:absent"
+        return None
+
+    def predict_vehicle(self, frame, vehicle_bbox: BoundingBox | None) -> list[ObjectDetectionResult]:  # noqa: ANN001
+        if vehicle_bbox is None:
+            return []
+        crop = frame[vehicle_bbox.y_min:vehicle_bbox.y_max, vehicle_bbox.x_min:vehicle_bbox.x_max]
+        if crop.size == 0:
+            return []
+        detections = self.model.predict(crop)
+        results: list[ObjectDetectionResult] = []
+        for detection in detections:
+            label = self._canonical_label(detection.label)
+            if label is None:
+                continue
+            absolute_bbox = BoundingBox(
+                x_min=vehicle_bbox.x_min + detection.bbox.x_min,
+                y_min=vehicle_bbox.y_min + detection.bbox.y_min,
+                x_max=vehicle_bbox.x_min + detection.bbox.x_max,
+                y_max=vehicle_bbox.y_min + detection.bbox.y_max,
+            )
+            results.append(
+                ObjectDetectionResult(
+                    label=label,
+                    confidence=detection.confidence,
+                    bbox=absolute_bbox,
+                )
+            )
+        return results
+
+
+class SeatbeltClassifierModel:
+    def __init__(
+        self,
+        model_path: str | Path,
+        score_threshold: float,
+        *,
+        image_size: int = 224,
+        present_class_names: list[str] | tuple[str, ...] | None = None,
+        absent_class_names: list[str] | tuple[str, ...] | None = None,
+    ) -> None:
+        try:
+            from ultralytics import YOLO
+        except ModuleNotFoundError as exc:
+            msg = "ultralytics bagimliligi eksik."
+            raise DependencyMissingError(msg) from exc
+        if not Path(model_path).exists():
+            msg = f"Seatbelt classifier modeli bulunamadi: {model_path}"
+            raise ModelArtifactError(msg)
+        _device, device_name = _resolve_torch_device()
+        self.device_name = device_name
+        self.score_threshold = float(score_threshold)
+        self.image_size = int(image_size)
+        self.present_class_names = {
+            self._normalize_class_name(name)
+            for name in (present_class_names or ("seatbelt", "seat_belt"))
+        }
+        self.absent_class_names = {
+            self._normalize_class_name(name)
+            for name in (absent_class_names or ("no_seatbelt", "noseatbelt", "no-seatbelt"))
+        }
+        self.model = YOLO(str(model_path))
+
+    @staticmethod
+    def _normalize_class_name(name: str) -> str:
+        return str(name).strip().lower().replace("-", "_").replace(" ", "_")
+
+    @staticmethod
+    def _class_name(names, index: int):  # noqa: ANN001
+        if hasattr(names, "get"):
+            return names.get(index, index)
+        if isinstance(names, (list, tuple)) and 0 <= index < len(names):
+            return names[index]
+        return index
+
+    def _canonical_label(self, raw_label: str, confidence: float) -> str:
+        if confidence < self.score_threshold:
+            return "seatbelt:unknown"
+        normalized = self._normalize_class_name(raw_label)
+        if normalized in self.present_class_names:
+            return "seatbelt:present"
+        if normalized in self.absent_class_names:
+            return "seatbelt:absent"
+        return "seatbelt:unknown"
+
+    def predict_roi(self, frame, roi_bbox: BoundingBox | None) -> SeatbeltClassificationResult | None:  # noqa: ANN001
+        if roi_bbox is None:
+            return None
+        crop = frame[roi_bbox.y_min:roi_bbox.y_max, roi_bbox.x_min:roi_bbox.x_max]
+        if crop.size == 0:
+            return None
+        prediction = self.model.predict(
+            source=crop,
+            imgsz=self.image_size,
+            device=self.device_name,
+            verbose=False,
+        )[0]
+        probs = getattr(prediction, "probs", None)
+        if probs is None or getattr(probs, "data", None) is None:
+            return None
+        scores_array = probs.data.detach().cpu().numpy().astype(float)
+        if scores_array.size == 0:
+            return None
+        names = prediction.names
+        scores = {
+            self._normalize_class_name(str(self._class_name(names, index))): float(score)
+            for index, score in enumerate(scores_array.tolist())
+        }
+        best_index = int(np.argmax(scores_array))
+        raw_label = str(self._class_name(names, best_index))
+        confidence = float(scores_array[best_index])
+        return SeatbeltClassificationResult(
+            label=self._canonical_label(raw_label, confidence),
+            confidence=confidence,
+            bbox=roi_bbox,
+            scores=scores,
+        )
 
 
 class YoloWorldCabinObjectModel:

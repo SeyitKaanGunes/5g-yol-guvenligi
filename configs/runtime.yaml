@@ -1,5 +1,5 @@
 {
-  "version": "v1.2.0",
+  "version": "v1.4.0",
   "tracker_backend": "bytetrack",
   "ocr_backend": "paddleocr_onnx",
   "pipeline": {
@@ -167,6 +167,35 @@
     "class_name": "cell phone",
     "required_hits": 1,
     "window_frames": 4
+  },
+  "seatbelt_classifier": {
+    "enabled": true,
+    "model_path": "artifacts/models/seatbelt_classifier/combined_yolov8n_cls/best.pt",
+    "score_threshold": 0.55,
+    "image_size": 224,
+    "required_hits": 2,
+    "window_frames": 4,
+    "run_interval_frames": 4,
+    "roi_expand_ratio": 0.08,
+    "torso_top_ratio": 0.18,
+    "torso_bottom_ratio": 0.92,
+    "vehicle_class_names": ["vehicle", "car", "truck", "bus"],
+    "present_class_names": ["seatbelt", "seat_belt"],
+    "absent_class_names": ["no_seatbelt", "noseatbelt", "no-seatbelt"],
+    "_note": "Sadece car/truck/bus track'lerinde surucu torso crop'u uzerinden lokal Ultralytics classification. Ana behavior_label degismez; sonuc derived_labels/supporting_objects/evidence/annotated overlay'de seatbelt:present|absent|unknown olarak destek sinyali tasir."
+  },
+  "helmet_detector": {
+    "enabled": true,
+    "model_path": "artifacts/models/helmet_detector/combined_yolov8n_v1/best.pt",
+    "score_threshold": 0.35,
+    "image_size": 640,
+    "required_hits": 2,
+    "window_frames": 5,
+    "run_interval_frames": 3,
+    "vehicle_class_names": ["motorcycle"],
+    "present_class_names": ["helmet"],
+    "absent_class_names": ["no_helmet", "no helmet"],
+    "_note": "Sadece motorcycle track'lerinde bizim egittigimiz YOLO detector calisir. rider/licence siniflari destek icin yok sayilir; helmet/no_helmet bbox'lari helmet:present|absent kaniti olarak tasinir."
   },
   "pose_estimator": {
     "enabled": true,
