@@ -316,6 +316,7 @@ class VehicleBodyTypeClassifier:
         enabled: bool = True,
         classify_vehicle_labels: set[str] | None = None,
         min_confidence: float = 0.05,
+        body_type_labels_path: str | Path | None = None,
     ) -> None:
         self.enabled = enabled
         self.model_id = model_id
@@ -325,7 +326,30 @@ class VehicleBodyTypeClassifier:
         self.processor = None
         self.backend: str | None = None
         self.class_labels: dict[int, str] | None = None
+        self.body_type_by_class_id = self._load_body_type_labels(body_type_labels_path)
         self.device, _device_name = _resolve_torch_device()
+
+    @classmethod
+    def _load_body_type_labels(cls, body_type_labels_path: str | Path | None) -> dict[int, str]:
+        if body_type_labels_path is None:
+            return {}
+        labels_path = Path(body_type_labels_path)
+        if not labels_path.exists():
+            msg = f"Vehicle body-type label dosyasi bulunamadi: {labels_path}"
+            raise ModelArtifactError(msg)
+        body_type_by_class_id: dict[int, str] = {}
+        with labels_path.open(encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                raw_class_id = row.get("global_class_id", "")
+                raw_body_type = row.get("body_type", "")
+                if not raw_class_id or not raw_body_type:
+                    continue
+                body_type = str(raw_body_type).strip().lower()
+                if body_type not in cls.DISPLAY_LABELS:
+                    msg = f"Desteklenmeyen vehicle body type '{raw_body_type}' in {labels_path}"
+                    raise ModelArtifactError(msg)
+                body_type_by_class_id[int(raw_class_id)] = body_type
+        return body_type_by_class_id
 
     @classmethod
     def fallback(cls, coarse_label: str | None, confidence: float | None = None) -> VehicleBodyTypeResult:
@@ -372,11 +396,16 @@ class VehicleBodyTypeClassifier:
         labels = self.model.config.id2label
         return str(labels.get(class_index) or labels.get(str(class_index), ""))
 
+    def _body_type_for_class_index(self, class_index: int) -> str | None:
+        body_type = self.body_type_by_class_id.get(int(class_index))
+        if body_type is not None:
+            return body_type
+        return self._body_type_from_label(self._label_for_index(class_index))
+
     def _body_type_scores(self, scores) -> dict[str, float]:  # noqa: ANN001
         body_type_scores: dict[str, float] = {}
         for class_index, score in enumerate(scores.detach().cpu().tolist()):
-            raw_label = self._label_for_index(class_index)
-            vehicle_type = self._body_type_from_label(raw_label)
+            vehicle_type = self._body_type_for_class_index(class_index)
             if vehicle_type is None:
                 continue
             body_type_scores[vehicle_type] = body_type_scores.get(vehicle_type, 0.0) + float(score)

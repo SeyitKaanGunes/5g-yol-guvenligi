@@ -38,6 +38,7 @@
   "vehicle_type_classifier": {
     "enabled": true,
     "model_id": "Jordo23/vehicle-classifier",
+    "body_type_labels_path": "configs/vehicle_body_type_labels.csv",
     "min_confidence": 0.05,
     "run_interval_frames": 8,
     "classify_vehicle_labels": ["car", "truck"],

@@ -848,6 +848,51 @@ def test_vehicle_body_type_scores_aggregate_style_labels() -> None:
     assert max(body_scores.items(), key=lambda item: item[1])[0] == "sedan"
 
 
+def test_vehicle_body_type_scores_use_class_id_label_table(tmp_path: Path) -> None:
+    class FakeScores:
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def tolist(self):
+            return [0.30, 0.25, 0.20, 0.05]
+
+    labels_path = tmp_path / "vehicle_body_type_labels.csv"
+    labels_path.write_text(
+        "\n".join(
+            [
+                "global_class_id,class_name,make,model,model_year,body_type,source,confidence,raw_source",
+                "0,Acura Cl 1997,Acura,Cl,1997,coupe,manual_override,1.00,",
+                "1,Ford Edge 2005,Ford,Edge,2005,suv,manual_override,1.00,",
+                "2,Chevrolet Cavalier 2006,Chevrolet,Cavalier,2006,sedan,manual_override,1.00,",
+                "3,Polaris Slingshot 2015,Polaris,Slingshot,2015,motorcycle,manual_override,1.00,",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    classifier = VehicleBodyTypeClassifier("unused", enabled=False, body_type_labels_path=labels_path)
+    classifier.model = type(
+        "Model",
+        (),
+        {
+            "config": type(
+                "Config",
+                (),
+                {"id2label": {0: "Acura Cl 1997", 1: "Ford Edge 2005", 2: "Chevrolet Cavalier 2006", 3: "Polaris Slingshot 2015"}},
+            )(),
+        },
+    )()
+
+    body_scores = classifier._body_type_scores(FakeScores())
+
+    assert round(body_scores["coupe"], 2) == 0.30
+    assert round(body_scores["suv"], 2) == 0.25
+    assert round(body_scores["sedan"], 2) == 0.20
+    assert round(body_scores["motorcycle"], 2) == 0.05
+
+
 def test_seatbelt_torso_roi_keeps_shoulder_and_lower_torso_context() -> None:
     pipeline = _build_pipeline(
         seatbelt_classifier=FakeSeatbeltClassifier(),

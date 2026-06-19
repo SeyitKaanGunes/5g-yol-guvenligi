@@ -292,6 +292,10 @@ def _build_runtime_model_bundle(config: dict[str, Any], project_root: Path, sign
         msg = f"Smoking detector modeli bulunamadi: {smoking_model_path}"
         raise ModelArtifactError(msg)
     cabin_model_path = _resolve_runtime_path(project_root, cabin_object_config["model_path"])
+    body_type_labels_path = vehicle_type_config.get("body_type_labels_path")
+    resolved_body_type_labels_path = (
+        _resolve_runtime_path(project_root, body_type_labels_path) if body_type_labels_path else None
+    )
 
     return RuntimeModelBundle(
         config=config,
@@ -311,6 +315,7 @@ def _build_runtime_model_bundle(config: dict[str, Any], project_root: Path, sign
                 for name in vehicle_type_config.get("classify_vehicle_labels", ["car", "truck"])
             },
             min_confidence=float(vehicle_type_config.get("min_confidence", 0.05)),
+            body_type_labels_path=resolved_body_type_labels_path,
         ),
         plate_detector=PlateDetectorModel(
             model_path=plate_model_path,
